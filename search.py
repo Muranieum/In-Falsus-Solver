@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Sequence
-from itertools import product
 import time
 
 from solver import (
@@ -64,6 +63,7 @@ class _Cover:
     pp: int
     coverage: frozenset[Axial]
     efficiency: float
+    excess: int
 
 
 @dataclass(frozen=True)
@@ -135,8 +135,8 @@ def _pp(board: Board, ps: Sequence[Placement]):
     return len(ps) + oob + overlap + disconnect
 
 
-def _allowed(ev: Evaluation, ps, max_pieces):
-    return len(ps) <= max_pieces and ev.total_excess <= 1
+def _allowed(ev: Evaluation, ps, max_pieces, max_excess=1):
+    return len(ps) <= max_pieces and ev.total_excess <= max_excess
 
 
 def _region_candidates(region, types):
@@ -154,7 +154,7 @@ def _region_candidates(region, types):
 
 
 def _cover_region(board, region, candidates, tolerances, desired,
-                  max_pieces, config, counter):
+                  max_pieces, config, counter, log=None):
     """Enumerate covers by increasing piece count; retain the best 50.
 
     The first complete cover establishes min_pp. Enumeration continues only
@@ -168,7 +168,7 @@ def _cover_region(board, region, candidates, tolerances, desired,
     for cell in options:
         options[cell].sort(key=_pkey)
 
-    retained = {}                 # exact coverage -> best _Cover
+    retained = {}                 # (M class, exact coverage) -> best _Cover
     min_pp = None
     chosen = []
     chosen_keys = set()
@@ -185,7 +185,7 @@ def _cover_region(board, region, candidates, tolerances, desired,
         nonlocal min_pp, retained
         coverage = frozenset(c for piece in ps for c in piece.cells)
         item = _Cover(region.id, ps, pp, coverage,
-                      (ev.attack + ev.defence) / max(1, pp))
+                      (ev.attack + ev.defence) / max(1, pp), ev.total_excess)
 
         if min_pp is None or pp < min_pp:
             min_pp = pp
@@ -195,21 +195,29 @@ def _cover_region(board, region, candidates, tolerances, desired,
         if pp > min_pp + 1:
             return
 
-        old = retained.get(coverage)
-        if old is not None:
-            if (pp, -len(coverage), _ckey(ps)) >= (
-                    old.pp, -len(old.coverage), _ckey(old.placements)):
-                return
-        retained[coverage] = item
+        cache_key = (ev.total_excess, coverage)
+        old = retained.get(cache_key)
+        if old is not None and (pp, -len(coverage), _ckey(ps)) >= (
+                old.pp, -len(old.coverage), _ckey(old.placements)):
+            return
+        retained[cache_key] = item
 
-        # Shared capacity: all min_PP entries first, then PP+1 entries.
-        ordered = sorted(
-            retained.items(),
-            key=lambda pair: (pair[1].pp, -len(pair[1].coverage),
-                              -pair[1].efficiency,
-                              _ckey(pair[1].placements)),
-        )
-        retained = dict(ordered[:config.configurations_per_pp])
+        # Shared 50-entry capacity, while ensuring both M classes survive
+        # whenever both have candidates. Remaining slots use the normal
+        # PP/coverage/efficiency ordering.
+        ordered = sorted(retained.values(), key=lambda x: (
+            x.pp, -len(x.coverage), -x.efficiency, x.excess,
+            _ckey(x.placements)))
+        if len({x.excess for x in ordered}) > 1 and len(ordered) > config.configurations_per_pp:
+            reserved = [next(x for x in ordered if x.excess == m) for m in (0, 1)]
+            reserved_keys = {(x.excess, x.coverage) for x in reserved}
+            rest = [x for x in ordered
+                    if (x.excess, x.coverage) not in reserved_keys]
+            kept = reserved + rest[:max(0, config.configurations_per_pp - len(reserved))]
+            retained = {(x.excess, x.coverage): x for x in kept}
+        else:
+            retained = {(x.excess, x.coverage): x
+                        for x in ordered[:config.configurations_per_pp]}
 
     def enumerate_exact_piece_count(piece_count):
         def visit(covered):
@@ -229,7 +237,6 @@ def _cover_region(board, region, candidates, tolerances, desired,
                 if min_pp is not None and pp > min_pp + 1:
                     return
                 ev = evaluate_configuration(board, ps, tolerances, desired)
-                # Region-cover solutions must not spend the 0.89 multiplier.
                 if ev.total_excess <= 1:
                     retain(ps, pp, ev)
                 return
@@ -289,16 +296,16 @@ def _cover_region(board, region, candidates, tolerances, desired,
     return sorted(
         retained.values(),
         key=lambda item: (item.pp, -len(item.coverage), -item.efficiency,
-                          _ckey(item.placements)),
+                          item.excess, _ckey(item.placements)),
     )
 
 
-def _merge(board, state, cover, tolerances, desired, max_pieces):
+def _merge(board, state, cover, tolerances, desired, max_pieces, max_excess=1):
     by_key = {_pkey(p): p for p in state.placements}
     by_key.update({_pkey(p): p for p in cover.placements})
     ps = tuple(by_key[k] for k in sorted(by_key))
     ev = evaluate_configuration(board, ps, tolerances, desired)
-    if len(ps) > max_pieces or ev.total_excess > 1:
+    if len(ps) > max_pieces or ev.total_excess > max_excess:
         return None
     newly_activated = (set(ev.activated_region_ids)
                        - set(state.evaluation.activated_region_ids))
@@ -398,26 +405,187 @@ def _closest_component_pairs(ps):
     return distances
 
 
-def _placements_near(types, anchors, existing_keys):
-    """Generate placements touching the supplied partial connector structure."""
+def _placements_touching_cells(types, cells, existing_keys):
+    """Generate unique placements that touch at least one supplied cell."""
     near_cells = set()
-    for old in anchors:
-        for q, r in old.cells:
-            near_cells.add((q, r))
-            near_cells.update((q + dq, r + dr) for dq, dr in DIRECTIONS)
+    for q, r in cells:
+        near_cells.add((q, r))
+        near_cells.update((q + dq, r + dr) for dq, dr in DIRECTIONS)
+
     found = {}
     for piece in types:
         for tq, tr in near_cells:
             for pq, pr in piece.cells:
                 anchor = (tq - pq, tr - pr)
-                candidate = Placement(piece.name, piece.colour, anchor,
-                                      translated_cells(piece, anchor))
+                candidate = Placement(
+                    piece.name, piece.colour, anchor,
+                    translated_cells(piece, anchor))
                 key = _pkey(candidate)
                 if key in existing_keys or key in found:
                     continue
-                if any(_touches(candidate, old) for old in anchors):
-                    found[key] = candidate
+                # The anchor construction places at least one candidate cell
+                # on a supplied cell or one of its six neighbours.
+                found[key] = candidate
     return tuple(found[k] for k in sorted(found))
+
+
+def _closest_component_pairs(ps, limit_points=5):
+    """Return all closest island pairs and their five closest cell pairs."""
+    components = _components(ps)
+    if len(components) < 2:
+        return []
+    component_cells = [
+        (comp, tuple(sorted({cell for i in comp for cell in ps[i].cells})))
+        for comp in components
+    ]
+    best = None
+    result = []
+    for i in range(len(component_cells)):
+        comp_a, cells_a = component_cells[i]
+        for j in range(i + 1, len(component_cells)):
+            comp_b, cells_b = component_cells[j]
+            pairs = sorted(
+                (_hex_distance(a, b), a, b)
+                for a in cells_a for b in cells_b)
+            distance = pairs[0][0]
+            if best is None or distance < best:
+                best = distance
+                result = [(comp_a, comp_b, pairs[:limit_points])]
+            elif distance == best:
+                result.append((comp_a, comp_b, pairs[:limit_points]))
+    return result
+
+
+def _component_region_ids(board, ps, component, tolerances, desired):
+    component_ps = tuple(ps[i] for i in component)
+    ev = evaluate_configuration(board, component_ps, tolerances, desired)
+    return set(ev.activated_region_ids)
+
+
+def _pair_realisations(board, state, comp_a, comp_b, region_options,
+                       tolerances, desired, max_pieces, config, counter,
+                       max_excess):
+    """Reconfigure only the regions belonging to the selected two islands."""
+    pair_indices = set(comp_a) | set(comp_b)
+    untouched = tuple(
+        p for i, p in enumerate(state.placements) if i not in pair_indices)
+    ids_a = _component_region_ids(
+        board, state.placements, comp_a, tolerances, desired)
+    ids_b = _component_region_ids(
+        board, state.placements, comp_b, tolerances, desired)
+    pair_regions = sorted(ids_a | ids_b)
+    if not pair_regions:
+        return [state]
+
+    partial = [_State(
+        untouched,
+        evaluate_configuration(board, untouched, tolerances, desired),
+        _pp(board, untouched))]
+    for rid in pair_regions:
+        pool = region_options.get(rid, ())
+        if not pool:
+            return []
+        expanded = []
+        for base in partial:
+            for cover in pool:
+                if counter[0] >= config.max_states:
+                    break
+                counter[0] += 1
+                by_key = {_pkey(p): p for p in base.placements}
+                by_key.update({_pkey(p): p for p in cover.placements})
+                ps = tuple(by_key[k] for k in sorted(by_key))
+                ev = evaluate_configuration(board, ps, tolerances, desired)
+                if not _allowed(ev, ps, max_pieces, max_excess):
+                    continue
+                expanded.append(_State(ps, ev, _pp(board, ps)))
+            if counter[0] >= config.max_states:
+                break
+        partial = _retain_lowest_pp(expanded, config.max_region_configurations)
+        if not partial or counter[0] >= config.max_states:
+            return []
+
+    active = set(state.evaluation.activated_region_ids)
+    valid = []
+    for item in partial:
+        if active.issubset(item.evaluation.activated_region_ids):
+            valid.append(item)
+    return valid
+
+
+def _connection_candidates(board, state, comp_a, comp_b, point_pairs,
+                           types, tolerances, desired, max_pieces, config,
+                           counter, max_excess):
+    """Find the cheapest complete connection using at most two new pieces."""
+    ps0 = state.placements
+    comp_a_ps = tuple(ps0[i] for i in comp_a)
+    comp_b_ps = tuple(ps0[i] for i in comp_b)
+    existing = {_pkey(p) for p in ps0}
+    endpoint_a = {a for _, a, _ in point_pairs}
+    endpoint_b = {b for _, _, b in point_pairs}
+
+    def valid_extension(extra):
+        ps = tuple(sorted(ps0 + tuple(extra), key=_pkey))
+        ev = evaluate_configuration(board, ps, tolerances, desired)
+        if not _allowed(ev, ps, max_pieces, max_excess):
+            return None
+        if not set(state.evaluation.activated_region_ids).issubset(
+                ev.activated_region_ids):
+            return None
+        if _raw_costs(board, ps)[2] >= _raw_costs(board, ps0)[2]:
+            return None
+        return _State(ps, ev, _pp(board, ps))
+
+    one_piece = {}
+    for candidate in _placements_touching_cells(types, endpoint_a, existing):
+        if not any(_touches(candidate, old) for old in comp_a_ps):
+            continue
+        if not any(_touches(candidate, old) for old in comp_b_ps):
+            continue
+        counter[0] += 1
+        item = valid_extension((candidate,))
+        if item is not None:
+            one_piece[_ckey(item.placements)] = item
+        if counter[0] >= config.max_states:
+            return _retain_lowest_pp(list(one_piece.values()),
+                                     config.max_region_configurations)
+
+    # Any valid one-piece connection is strictly no worse in piece count
+    # than a two-piece connection, so do not search two-piece bridges.
+    if one_piece:
+        return _retain_lowest_pp(list(one_piece.values()),
+                                 config.max_region_configurations)
+
+    # A first bridge piece must touch island A near one of the five closest
+    # point pairs and be within one further piece's reach of island B.
+    max_piece_span = max(
+        (_hex_distance(a, b) for piece in types for a in piece.cells
+         for b in piece.cells), default=0)
+    b_cells = {cell for p in comp_b_ps for cell in p.cells}
+    first_candidates = _placements_touching_cells(types, endpoint_a, existing)
+    two_piece = {}
+    for first in first_candidates:
+        if not any(_touches(first, old) for old in comp_a_ps):
+            continue
+        if min((_hex_distance(c, b) for c in first.cells for b in b_cells),
+               default=10**9) > max_piece_span + 1:
+            continue
+        first_key = _pkey(first)
+        second_candidates = _placements_touching_cells(
+            types, first.cells, existing | {first_key})
+        for second in second_candidates:
+            if not any(_touches(second, old) for old in comp_b_ps):
+                continue
+            counter[0] += 1
+            item = valid_extension((first, second))
+            if item is not None:
+                two_piece[_ckey(item.placements)] = item
+            if counter[0] >= config.max_states:
+                break
+        if counter[0] >= config.max_states:
+            break
+    return _retain_lowest_pp(list(two_piece.values()),
+                             config.max_region_configurations)
+
 
 
 def _retain_lowest_pp(items, limit):
@@ -439,112 +607,72 @@ def _retain_lowest_pp(items, limit):
 
 
 def _connected_variants(board, state, region_options, types, tolerances,
-                        desired, max_pieces, config, counter):
-    """Reconfigure active-region covers incrementally, then connect closest islands.
+                        desired, max_pieces, config, counter, max_excess=1):
+    """Find one-piece connections for the closest island pair(s), then stop.
 
-    At every combination stage only the best configured number of partial
-    configurations survive. Connectivity considers only the closest island
-    pair(s); tied pairs are all explored. Each connector depth is pruned to
-    the same PP/coverage retention rule.
+    All island pairs tied for minimum hex distance are checked. Candidate
+    placements are generated around the five closest cell-pair anchors on
+    the first island and retained only if they touch both selected islands.
+    If any valid one-piece connection is found, no further connector search
+    is performed in this call.
     """
-    active = sorted(state.evaluation.activated_region_ids)
-    if not active:
+    components = _components(state.placements)
+    if len(components) < 2:
         return []
 
-    # Incremental Cartesian combination with pruning after each region. This
-    # deliberately avoids constructing the full 50**N product.
-    partial = [_State((), evaluate_configuration(board, (), tolerances, desired), 0)]
-    for rid in active:
-        pool = region_options.get(rid, ())
-        if not pool:
-            return []
-        expanded = []
-        for base in partial:
-            for cover in pool:
-                if counter[0] >= config.max_states:
-                    break
-                counter[0] += 1
-                by_key = {_pkey(p): p for p in base.placements}
-                by_key.update({_pkey(p): p for p in cover.placements})
-                ps = tuple(by_key[k] for k in sorted(by_key))
-                ev = evaluate_configuration(board, ps, tolerances, desired)
-                if not _allowed(ev, ps, max_pieces):
-                    continue
-                if not set(active[:active.index(rid) + 1]).issubset(ev.activated_region_ids):
-                    continue
-                expanded.append(_State(ps, ev, _pp(board, ps)))
+    closest_pairs = _closest_component_pairs(state.placements, limit_points=5)
+    if not closest_pairs:
+        return []
+
+    found = {}
+    old_disconnect = len(components) - 1
+
+    # Evaluate every island pair tied for the smallest node distance.
+    for comp_a, comp_b, point_pairs in closest_pairs:
+        island_a = tuple(state.placements[i] for i in comp_a)
+        island_b = tuple(state.placements[i] for i in comp_b)
+        existing_keys = {_pkey(p) for p in state.placements}
+
+        # Generate each geometric placement once from the five closest
+        # endpoints on island A, then test whether it also touches island B.
+        endpoint_a = {a for _, a, _ in point_pairs}
+        candidates = _placements_touching_cells(
+            types, endpoint_a, existing_keys)
+
+        for candidate in candidates:
             if counter[0] >= config.max_states:
                 break
-        partial = _retain_lowest_pp(expanded, config.max_region_configurations)
-        if not partial or counter[0] >= config.max_states:
-            break
-
-    # Include the current configuration if it remains a valid realisation.
-    current_ev = evaluate_configuration(board, state.placements, tolerances, desired)
-    if _allowed(current_ev, state.placements, max_pieces) and set(active).issubset(current_ev.activated_region_ids):
-        partial = _retain_lowest_pp(partial + [_State(
-            state.placements, current_ev, _pp(board, state.placements))],
-            config.max_region_configurations)
-
-    connected = []
-    frontier = partial
-    seen = {_ckey(x.placements) for x in partial}
-    depth_limit = config.max_connector_depth
-    if depth_limit is None:
-        depth_limit = max(0, max_pieces - min((len(x.placements) for x in partial), default=max_pieces))
-
-    for _depth in range(depth_limit + 1):
-        next_frontier = []
-        for current in frontier:
-            if counter[0] >= config.max_states:
-                break
-            pairs = _closest_component_pairs(current.placements)
-            if not pairs:
-                connected.append(current)
+            if not any(_touches(candidate, old) for old in island_a):
                 continue
-            # All pairs tied for closest are explored, no more distant pairs.
-            for comp_a, comp_b in pairs:
-                anchors = tuple(current.placements[i] for i in (*comp_a, *comp_b))
-                base_disconnect = _raw_costs(board, current.placements)[2]
-                chain_frontier = [(current.placements, anchors)]
-                chain_seen = {_ckey(current.placements)}
-                for _step in range(max(0, depth_limit - _depth)):
-                    chain_next = []
-                    for all_ps, chain_anchors in chain_frontier:
-                        existing_keys = {_pkey(p) for p in all_ps}
-                        for candidate in _placements_near(types, chain_anchors, existing_keys):
-                            if counter[0] >= config.max_states:
-                                break
-                            counter[0] += 1
-                            ps = tuple(sorted(all_ps + (candidate,), key=_pkey))
-                            key = _ckey(ps)
-                            if key in chain_seen:
-                                continue
-                            chain_seen.add(key)
-                            ev = evaluate_configuration(board, ps, tolerances, desired)
-                            if not _allowed(ev, ps, max_pieces):
-                                continue
-                            if not set(active).issubset(ev.activated_region_ids):
-                                continue
-                            item = _State(ps, ev, _pp(board, ps))
-                            disconnect = _raw_costs(board, ps)[2]
-                            if disconnect < base_disconnect:
-                                next_frontier.append(item)
-                            else:
-                                # Continue a multi-piece bridge from the new
-                                # connector without requiring immediate joining.
-                                chain_next.append((ps, chain_anchors + (candidate,)))
-                        if counter[0] >= config.max_states:
-                            break
-                    chain_frontier = chain_next
-                    if not chain_frontier or counter[0] >= config.max_states:
-                        break
-        frontier = _retain_lowest_pp(next_frontier, config.max_region_configurations)
-        if not frontier or counter[0] >= config.max_states:
+            if not any(_touches(candidate, old) for old in island_b):
+                continue
+
+            counter[0] += 1
+            placements = tuple(sorted(
+                state.placements + (candidate,), key=_pkey))
+            ev = evaluate_configuration(
+                board, placements, tolerances, desired)
+            if not _allowed(ev, placements, max_pieces, max_excess):
+                continue
+            if not set(state.evaluation.activated_region_ids).issubset(
+                    ev.activated_region_ids):
+                continue
+
+            new_disconnect = _raw_costs(board, placements)[2]
+            if new_disconnect >= old_disconnect:
+                continue
+
+            item = _State(placements, ev, _pp(board, placements))
+            found[_ckey(placements)] = item
+
+        if counter[0] >= config.max_states:
             break
 
-    connected.extend(x for x in frontier if _raw_costs(board, x.placements)[2] == 0)
-    return _retain_lowest_pp(connected, config.max_region_configurations)
+    # A successful one-piece connection is the only operation attempted.
+    # Do not reconfigure covers or search for two-piece bridges here.
+    return _retain_lowest_pp(
+        list(found.values()), config.max_region_configurations)
+
 
 
 def _retain_states(items, limit):
@@ -560,79 +688,41 @@ def _retain_states(items, limit):
         -_coverage_size(x.placements), _ckey(x.placements)))
     return ordered[:limit]
 
-def solve(board: Board, piece_types: Sequence[PieceType],
-          tolerances: PenaltyTolerances,
-          desired: DesiredOutcome = DesiredOutcome(),
-          config: SearchConfig = SearchConfig()) -> SearchResult | None:
-    started = time.perf_counter()
-
-    def log(message):
-        if config.verbose:
-            print(f"[search +{time.perf_counter() - started:8.2f}s] {message}", flush=True)
-
-    if not board.playable_cells or not board.regions or not piece_types:
-        log("Stopped: board has no playable cells, no regions, or no enabled pieces.")
-        return None
-
-    max_pieces = tolerances.iota + 1
-    if config.max_piece_count is not None:
-        max_pieces = min(max_pieces, config.max_piece_count)
-    log(f"Starting staged connectivity search: {len(board.regions)} regions, "
-        f"{len(piece_types)} piece types; max pieces={max_pieces}.")
-
-    region_options = {}
-    region_search_states = 0
-    complete = True
-    candidate_count = 0
-    phase = time.perf_counter()
-    for index, region in enumerate(board.regions, 1):
-        candidates = _region_candidates(region, piece_types)
-        candidate_count += len(candidates)
-        if candidate_count > config.max_candidates:
-            raise ValueError(f"Candidate limit exceeded ({config.max_candidates}).")
-        log(f"Region {index}/{len(board.regions)} {region.id}: {len(candidates)} candidate placements.")
-        local_counter = [0]
-        covers = _cover_region(board, region, candidates, tolerances, desired,
-                               max_pieces, config, local_counter)
-        region_search_states += local_counter[0]
-        if local_counter[0] >= config.max_states:
-            complete = False
-        region_options[region.id] = covers
-        log(f"  retained {len(covers)} covers; best PP={covers[0].pp if covers else 'none'}; "
-            f"states={local_counter[0]:,}.")
-    log(f"Region precomputation finished in {time.perf_counter()-phase:.2f}s; "
-        f"{region_search_states:,} total region states.")
-
-    if not any(region_options.values()):
-        empty = evaluate_configuration(board, (), tolerances, desired)
-        return SearchResult((), empty, region_search_states, candidate_count, complete,
-                            "No region covers found within the M <= 1 limit.")
-
-    # Start with the globally most efficient available region. Keep up to 50
-    # alternatives for that region, with PP then coverage as tie-breakers.
+def _run_expansion(board, piece_types, tolerances, desired, config, max_pieces,
+                  region_options, max_excess, log=None):
+    """Run one expansion pass using the supplied M-class cover pools."""
     first_options = []
     for rid, covers in region_options.items():
         for cover in covers:
             first_options.append((cover.efficiency, -cover.pp,
                                   len(cover.coverage), rid, cover))
-    first_options.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3], _ckey(x[4].placements)))
+    if not first_options:
+        return [], 0, True
+
+    first_options.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3],
+                                      _ckey(x[4].placements)))
     first_rid = first_options[0][3]
-    frontier = [_State(c.placements,
-                       evaluate_configuration(board, c.placements, tolerances, desired), c.pp)
-                for c in region_options[first_rid]]
+    frontier = [
+        _State(c.placements,
+               evaluate_configuration(board, c.placements, tolerances, desired),
+               c.pp)
+        for c in region_options[first_rid]
+        if c.excess <= max_excess
+    ]
     frontier = _retain_states(frontier, config.max_region_configurations)
-    visited = {_ckey(s.placements) for s in frontier}
+    visited = {_ckey(x.placements) for x in frontier}
     valid = {}
-    expansion_states = 0
-    expansion_counter = [0]
+    counter = [0]
     round_no = 1
 
-    while frontier and expansion_states < config.max_states:
-        log(f"Expansion round {round_no}: {len(frontier)} configurations.")
+    while frontier and counter[0] < config.max_states:
+        round_started = time.perf_counter()
+        states_before_round = counter[0]
+        frontier_before_round = len(frontier)
         children = []
         all_regions_done = True
         for state in frontier:
-            if state.evaluation.valid and state.evaluation.total_excess <= 1:
+            if state.evaluation.valid and state.evaluation.total_excess <= max_excess:
                 valid[_ckey(state.placements)] = state
             activated = set(state.evaluation.activated_region_ids)
             remaining = [rid for rid, covers in region_options.items()
@@ -641,78 +731,91 @@ def solve(board: Board, piece_types: Sequence[PieceType],
                 continue
             all_regions_done = False
 
-            # Rank the next target region by marginal AD/PP for this exact
-            # parent configuration. Only its 50 cached covers are considered.
             ranked_regions = []
+            state_keys = {_pkey(p) for p in state.placements}
+            # The pass-specific hard piece budget is iota, plus one only in
+            # the M<=1 pass. Other excess penalties may make the effective
+            # budget smaller; _merge() still checks those exact constraints.
+            piece_budget = tolerances.iota + max_excess
+            pieces_left = piece_budget - len(state_keys)
+
             for rid in remaining:
+                covers_for_region = region_options[rid]
+                # Compute the cheapest possible addition for this region,
+                # accounting for placements already present in the state.
+                min_additional = min(
+                    (len({_pkey(p) for p in cover.placements} - state_keys)
+                     for cover in covers_for_region),
+                    default=piece_budget + 1)
+                if min_additional > pieces_left:
+                    continue
+
                 ranked_covers = []
-                for cover in region_options[rid]:
-                    merged = _merge(board, state, cover, tolerances, desired, max_pieces)
+                for cover in covers_for_region:
+                    cover_keys = {_pkey(p) for p in cover.placements}
+                    combined_piece_count = len(state_keys | cover_keys)
+                    # Avoid expensive evaluation of a cover that cannot fit
+                    # in the remaining iota-derived piece allowance.
+                    if combined_piece_count > piece_budget:
+                        continue
+                    merged = _merge(board, state, cover, tolerances, desired,
+                                    max_pieces, max_excess)
                     if merged is None:
                         continue
                     delta_pp = max(1, merged.pp - state.pp)
-                    delta_ad = max(0, merged.evaluation.attack + merged.evaluation.defence
-                                   - state.evaluation.attack - state.evaluation.defence)
-                    ranked_covers.append((delta_ad / delta_pp, -merged.pp,
-                                          sum(len(p.cells) for p in merged.placements), merged))
+                    delta_ad = max(
+                        0, merged.evaluation.attack + merged.evaluation.defence
+                        - state.evaluation.attack - state.evaluation.defence)
+                    ranked_covers.append((
+                        delta_ad / delta_pp, -merged.pp,
+                        sum(len(p.cells) for p in merged.placements), merged))
                 if ranked_covers:
-                    ranked_covers.sort(key=lambda x: (-x[0], -x[1], -x[2],
-                                                      _ckey(x[3].placements)))
+                    ranked_covers.sort(key=lambda x: (
+                        -x[0], -x[1], -x[2], _ckey(x[3].placements)))
                     best = ranked_covers[0]
-                    ranked_regions.append((best[0], -best[1], -best[2], rid,
-                                           [x[3] for x in ranked_covers]))
+                    ranked_regions.append((
+                        best[0], -best[1], -best[2], rid,
+                        [x[3] for x in ranked_covers]))
             if not ranked_regions:
                 continue
             ranked_regions.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
-            # Before any disconnect penalty, take the best next region only.
-            # Once a disconnect is introduced, evaluate both ways of adding
-            # the next region and reconfiguring/connecting existing islands.
             current_disconnect = _raw_costs(board, state.placements)[2]
             selected = ranked_regions[:max(1, config.region_branch_width)]
             for _, _, _, rid, covers in selected:
                 for child in covers[:config.max_region_configurations]:
-                    if expansion_states >= config.max_states:
+                    if counter[0] >= config.max_states:
                         break
                     child_disconnect = _raw_costs(board, child.placements)[2]
                     children.append(child)
                     if child_disconnect > tolerances.disconnect:
-                        # Compare the new-island route against reconfiguring
-                        # cached covers and connecting the complete expanded
-                        # region set. This is triggered on the first expansion
-                        # that introduces a disconnect, not one round later.
                         connected_child = _connected_variants(
                             board, child, region_options, piece_types, tolerances,
-                            desired, max_pieces, config, expansion_counter)
-                        expansion_states = expansion_counter[0]
+                            desired, max_pieces, config, counter, max_excess)
                         children.extend(connected_child)
                         if current_disconnect > 0:
                             connected_existing = _connected_variants(
-                                board, state, region_options, piece_types, tolerances,
-                                desired, max_pieces, config, expansion_counter)
-                            expansion_states = expansion_counter[0]
+                                board, state, region_options, piece_types,
+                                tolerances, desired, max_pieces, config,
+                                counter, max_excess)
                             for connected in connected_existing:
                                 by_key = {_pkey(p): p for p in connected.placements}
                                 by_key.update({_pkey(p): p for p in child.placements})
                                 combined = tuple(by_key[k] for k in sorted(by_key))
                                 combined_ev = evaluate_configuration(
                                     board, combined, tolerances, desired)
-                                if _allowed(combined_ev, combined, max_pieces):
+                                if _allowed(combined_ev, combined, max_pieces,
+                                            max_excess):
                                     children.append(_State(
-                                        combined, combined_ev, _pp(board, combined)))
-                    if expansion_counter[0] < config.max_states:
-                        expansion_counter[0] += 1
-                    expansion_states = expansion_counter[0]
-                if expansion_states >= config.max_states:
+                                        combined, combined_ev,
+                                        _pp(board, combined)))
+                    counter[0] += 1
+                if counter[0] >= config.max_states:
                     break
 
-            # If this state already has disconnects, also test whether its
-            # active-region cover alternatives can make it cheaper to connect.
             if current_disconnect > tolerances.disconnect:
                 connected = _connected_variants(
                     board, state, region_options, piece_types, tolerances,
-                    desired, max_pieces, config,
-                    expansion_counter)
-                expansion_states = expansion_counter[0]
+                    desired, max_pieces, config, counter, max_excess)
                 children.extend(connected)
 
         if all_regions_done:
@@ -724,35 +827,122 @@ def solve(board: Board, piece_types: Sequence[PieceType],
                 visited.add(key)
                 fresh.append(child)
         frontier = _retain_states(fresh, config.beam_width)
-        log(f"  next frontier={len(frontier)}, valid={len(valid)}, "
-            f"visited={len(visited):,}, expansion states={expansion_states:,}.")
+        round_elapsed = time.perf_counter() - round_started
+        round_states = counter[0] - states_before_round
+        if log is not None:
+            pass_name = "M=0" if max_excess == 0 else "M<=1"
+            log(
+                f"{pass_name} expansion round {round_no}: "
+                f"{round_elapsed:.2f}s; {round_states:,} states "
+                f"({counter[0]:,} cumulative); "
+                f"frontier {frontier_before_round}->{len(frontier)}; "
+                f"{len(valid)} valid."
+            )
         round_no += 1
         if not frontier:
             break
 
-    if expansion_states >= config.max_states:
-        complete = False
-    log(f"Region/connectivity expansion finished in {time.perf_counter()-phase:.2f}s "
-        f"({expansion_states:,} expansion states).")
-
+    complete = counter[0] < config.max_states
     final = dict(valid)
     for state in frontier:
         ev = evaluate_configuration(board, state.placements, tolerances, desired)
-        if ev.valid and ev.total_excess <= 1:
+        if ev.valid and ev.total_excess <= max_excess:
             final[_ckey(state.placements)] = state
-    explored = region_search_states + expansion_states
+    return list(final.values()), counter[0], complete
+
+
+def solve(board: Board, piece_types: Sequence[PieceType],
+          tolerances: PenaltyTolerances,
+          desired: DesiredOutcome = DesiredOutcome(),
+          config: SearchConfig = SearchConfig()) -> SearchResult | None:
+    started = time.perf_counter()
+
+    def log(message):
+        if config.verbose:
+            print(f"[search +{time.perf_counter() - started:8.2f}s] {message}",
+                  flush=True)
+
+    if not board.playable_cells or not board.regions or not piece_types:
+        return None
+
+    max_pieces = tolerances.iota + 1
+    if config.max_piece_count is not None:
+        max_pieces = min(max_pieces, config.max_piece_count)
+
+    region_options = {}
+    region_search_states = 0
+    complete = True
+    candidate_count = 0
+    phase = time.perf_counter()
+    for region in board.regions:
+        candidates = _region_candidates(region, piece_types)
+        candidate_count += len(candidates)
+        if candidate_count > config.max_candidates:
+            raise ValueError(f"Candidate limit exceeded ({config.max_candidates}).")
+        local_counter = [0]
+        covers = _cover_region(board, region, candidates, tolerances, desired,
+                               max_pieces, config, local_counter)
+        region_search_states += local_counter[0]
+        if local_counter[0] >= config.max_states:
+            complete = False
+        region_options[region.id] = {
+            0: tuple(c for c in covers if c.excess == 0),
+            1: tuple(c for c in covers if c.excess == 1),
+        }
+    log(f"Region precomputation: {time.perf_counter()-phase:.2f}s "
+        f"({region_search_states:,} states).")
+
+    if not any(pool[0] or pool[1] for pool in region_options.values()):
+        empty = evaluate_configuration(board, (), tolerances, desired)
+        return SearchResult((), empty, region_search_states, candidate_count,
+                            complete, "No region covers found within the M <= 1 limit.")
+
+    # Pass 1: strictly zero-excess configurations.
+    pass0_options = {rid: pools[0] for rid, pools in region_options.items()
+                     if pools[0]}
+    phase = time.perf_counter()
+    pass0, states0, complete0 = _run_expansion(
+        board, piece_types, tolerances, desired, config, max_pieces,
+        pass0_options, 0, log)
+    log(f"M=0 expansion: {time.perf_counter()-phase:.2f}s ({states0:,} states).")
+
+    # Pass 2: restart from the same region cache, allowing M=0 and M=1 covers.
+    pass1_options = {rid: pools[0] + pools[1]
+                     for rid, pools in region_options.items()
+                     if pools[0] or pools[1]}
+    phase = time.perf_counter()
+    pass1, states1, complete1 = _run_expansion(
+        board, piece_types, tolerances, desired, config, max_pieces,
+        pass1_options, 1, log)
+    log(f"M<=1 expansion: {time.perf_counter()-phase:.2f}s ({states1:,} states).")
+
+    candidates = pass0 + pass1
+    final = {}
+    for state in candidates:
+        key = _ckey(state.placements)
+        old = final.get(key)
+        if old is None or state.evaluation.objective > old.evaluation.objective:
+            final[key] = state
+
+    explored = region_search_states + states0 + states1
+    complete = complete and complete0 and complete1
     if not final:
         empty = evaluate_configuration(board, (), tolerances, desired)
         return SearchResult((), empty, explored, candidate_count, complete,
                             "No valid configuration found within the M <= 1 limit.")
-    best = min(final.values(), key=lambda x: (-x.evaluation.objective, x.pp,
-                                               len(x.placements), _ckey(x.placements)))
-    log(f"Finished: {len(final)} valid configurations; best AD={best.evaluation.objective}; "
-        f"states={explored:,}.")
-    return SearchResult(best.placements, best.evaluation, explored, candidate_count,
-                        complete, "Best configuration found by staged connectivity search."
-                        if complete else
-                        "Search state limit reached; best valid configuration found so far.")
+
+    best = min(final.values(), key=lambda x: (
+        -x.evaluation.objective, x.pp, len(x.placements), _ckey(x.placements)))
+    log(f"Finished in {time.perf_counter()-started:.2f}s; "
+        f"{len(final)} valid configurations; best AD={best.evaluation.objective}; "
+        f"{explored:,} states.")
+    return SearchResult(
+        best.placements, best.evaluation, explored, candidate_count, complete,
+        "Best configuration found by two-pass staged connectivity search."
+        if complete else
+        "Search state limit reached; best valid configuration found so far.")
+
+
 
 def generate_relevant_candidates(board: Board, piece_types: Sequence[PieceType],
                                  max_candidates: int = 50_000):
