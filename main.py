@@ -4,12 +4,12 @@ import sys
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import QAction, QColor, QBrush, QPen, QPainter, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QPushButton, QToolButton, QVBoxLayout,
-    QWidget, QGraphicsView, QGraphicsScene, QSizePolicy,
+    QWidget, QGraphicsView, QGraphicsScene, QSizePolicy, QSpinBox, QCheckBox, QComboBox, QLineEdit,
 )
 
 
@@ -23,7 +23,7 @@ PALETTE = [
     ("Red", "#d43d55"),
     ("Yellow", "#c5a52a"),
     ("Green", "#168d76"),
-    ("Cyan", "#168ca9"),
+    ("Blue", "#168ca9"),
     ("Purple", "#9144a8"),
 ]
 
@@ -51,6 +51,8 @@ def pixel_to_axial(x: float, y: float, size: float) -> tuple[int, int]:
 
 
 class HexCanvas(QGraphicsView):
+    region_selected = Signal(object, object)  # region cells, stable anchor
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setScene(QGraphicsScene(self))
@@ -69,6 +71,8 @@ class HexCanvas(QGraphicsView):
         self.active_colour = PALETTE[0][1]
         self.erase_mode = False
         self.mode = "bounds"
+        self.selected_region = set()
+        self.region_stats = {}
         self.hex_size = HEX_SIZE
         self._panning = False
         self._pan_start = None
@@ -126,9 +130,7 @@ class HexCanvas(QGraphicsView):
 
     def set_mode(self, mode: str):
         self.mode = mode
-        self.setCursor(
-            Qt.CursorShape.OpenHandCursor if mode == "pan" else Qt.CursorShape.ArrowCursor
-        )
+        self.setCursor(Qt.CursorShape.OpenHandCursor if mode == "select" else Qt.CursorShape.ArrowCursor)
 
     def _inside_grid(self, q: int, r: int) -> bool:
         return GRID_MIN <= q <= GRID_MAX and GRID_MIN <= r <= GRID_MAX
@@ -203,11 +205,12 @@ class HexCanvas(QGraphicsView):
 
                 if key not in outside and key not in self.playable_cells:
                     self.playable_cells.add(key)
-    def save_file(self, path: str):
+    def save_file(self, path: str, conditions=None):
         data = {
             "format": "in-falsus-hex-board",
-            "version": 2,
+            "version": 6,
             "hex_orientation": "flat-top",
+            "conditions": conditions or {"iota_available": 16, "penalties": {"out_of_bounds": 0, "overlap": 0, "disconnect": 0}},
             "playable_cells": [{"q": q, "r": r} for q, r in sorted(self.playable_cells)],
             "cells": [
                 {"q": q, "r": r, "colour": colour}
@@ -237,7 +240,10 @@ class HexCanvas(QGraphicsView):
         self._snapshot()
         self.cells = loaded
         self.playable_cells = playable
+        self.selected_region = set()
+        self.region_stats = {}
         self.viewport().update()
+        return data.get("conditions", {"iota_available": 0, "penalties": {"out_of_bounds": 0, "overlap": 0, "disconnect": 0}})
 
     def _hex_polygon(self, centre: QPointF, size: float):
         return [
@@ -279,7 +285,40 @@ class HexCanvas(QGraphicsView):
             painter.setPen(QPen(QColor("#d8e1ea"), 1.2))
             painter.setBrush(QBrush(QColor(colour)))
             painter.drawPolygon(QPolygonF(self._hex_polygon(centre, self.hex_size * 0.91)))
+
+        if self.selected_region:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#ffffff"), 3.0))
+            for q, r in self.selected_region:
+                centre = axial_to_pixel(q, r, self.hex_size)
+                painter.drawPolygon(QPolygonF(self._hex_polygon(centre, self.hex_size * 0.96)))
         painter.restore()
+
+    def _region_at(self, key):
+        """Return the same-colour connected component containing key."""
+        colour = self.cells.get(key)
+        if colour is None:
+            return set()
+
+        region = {key}
+        queue = deque([key])
+        while queue:
+            q, r = queue.popleft()
+            for dq, dr in DIRECTIONS:
+                neighbour = (q + dq, r + dr)
+                if neighbour not in region and self.cells.get(neighbour) == colour:
+                    region.add(neighbour)
+                    queue.append(neighbour)
+        return region
+
+    def _select_region_at(self, viewport_pos):
+        scene_pos = self.mapToScene(viewport_pos)
+        key = pixel_to_axial(scene_pos.x(), scene_pos.y(), self.hex_size)
+        region = self._region_at(key)
+        self.selected_region = region
+        anchor = min(region) if region else None
+        self.region_selected.emit(region, anchor)
+        self.viewport().update()
 
     def _apply_at(self, viewport_pos):
         scene_pos = self.mapToScene(viewport_pos)
@@ -324,10 +363,8 @@ class HexCanvas(QGraphicsView):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            if self.mode == "pan":
-                self._panning = True
-                self._pan_start = event.position().toPoint()
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self.mode == "select":
+                self._select_region_at(event.position().toPoint())
                 event.accept()
                 return
             self._snapshot()
@@ -366,7 +403,7 @@ class HexCanvas(QGraphicsView):
             self._panning = False
             self._pan_start = None
             self.setCursor(
-                Qt.CursorShape.OpenHandCursor if self.mode == "pan" else Qt.CursorShape.ArrowCursor
+                Qt.CursorShape.OpenHandCursor if self.mode == "select" else Qt.CursorShape.ArrowCursor
             )
             event.accept()
             return
@@ -383,6 +420,8 @@ class HexCanvas(QGraphicsView):
             self._snapshot()
             self.cells.clear()
             self.playable_cells.clear()
+            self.selected_region.clear()
+            self.region_stats.clear()
             self.viewport().update()
 
 
@@ -390,14 +429,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("In Falsus Editor")
-        self.resize(1280, 820)
+        self.resize(1500, 900)
 
         root = QWidget()
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(10, 10, 10, 10)
         root_layout.setSpacing(8)
 
-        title = QLabel("IN FALSUS  /  HEXAGONAL PUZZLE EDITOR")
+        title = QLabel("IN FALSUS EDITOR")
         title.setStyleSheet("font-size: 16px; font-weight: 700; color: #e7edf4; padding: 5px;")
         root_layout.addWidget(title)
 
@@ -414,7 +453,7 @@ class MainWindow(QMainWindow):
         for label, mode, shortcut in (
             ("Bounds (A)", "bounds", "A"),
             ("Paint (S)", "paint", "S"),
-            ("Pan (D)", "pan", "D"),
+            ("Select (D)", "select", "D"),
         ):
             button = QToolButton()
             button.setText(label)
@@ -473,17 +512,161 @@ class MainWindow(QMainWindow):
         body.setSpacing(8)
         info = QFrame()
         info.setObjectName("panel")
-        info.setFixedWidth(230)
+        info.setFixedWidth(250)
         info_layout = QVBoxLayout(info)
-        info_layout.addWidget(QLabel("PUZZLE INFO"))
-        info_layout.addWidget(QLabel("Card metadata and region rewards will live here in the next milestone."))
-        info_layout.addSpacing(12)
-        info_layout.addWidget(QLabel("CONTROLS"))
+        info_layout.setContentsMargins(12, 12, 12, 12)
+        info_layout.setSpacing(8)
+
+        heading = QLabel("PUZZLE CONDITIONS")
+        heading.setStyleSheet("font-size: 13px; font-weight: 700; color: #e7edf4;")
+        info_layout.addWidget(heading)
+
+        presets_heading = QLabel("CARD PRESETS")
+        presets_heading.setStyleSheet("font-weight: 600; color: #8fa8b9; margin-top: 5px;")
+        info_layout.addWidget(presets_heading)
+
+        self.preset_name_edit = QLineEdit()
+        self.preset_name_edit.setPlaceholderText("Card name")
+        self.preset_name_edit.setStyleSheet(
+            "QLineEdit { background: #0f1b26; color: #f0f5f9; "
+            "border: 1px solid #496174; border-radius: 4px; padding: 5px; }"
+        )
+        info_layout.addWidget(self.preset_name_edit)
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.setPlaceholderText("Select saved card")
+        self.preset_combo.setStyleSheet(
+            "QComboBox { background: #0f1b26; color: #f0f5f9; "
+            "border: 1px solid #496174; border-radius: 4px; padding: 5px; }"
+        )
+        self.preset_combo.currentTextChanged.connect(self.load_card_preset)
+        info_layout.addWidget(self.preset_combo)
+
+        self.save_preset_button = QPushButton("Save card preset")
+        self.save_preset_button.clicked.connect(self.save_card_preset)
+        info_layout.addWidget(self.save_preset_button)
+
+        self.delete_preset_button = QPushButton("Delete selected preset")
+        self.delete_preset_button.setStyleSheet(
+            "QPushButton { background: #63313b; border: 1px solid #96505b; "
+            "border-radius: 5px; padding: 7px 12px; color: #ffffff; }"
+            "QPushButton:hover { background: #7a3b48; }"
+        )
+        self.delete_preset_button.clicked.connect(self.delete_card_preset)
+        info_layout.addWidget(self.delete_preset_button)
+
+        def add_condition_row(label_text, minimum=0, maximum=999, value=0):
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setStyleSheet("color: #c5d2dd;")
+            spin = QSpinBox()
+            spin.setRange(minimum, maximum)
+            spin.setValue(value)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+            spin.setMinimumWidth(76)
+            spin.setStyleSheet(
+                "QSpinBox { background: #0f1b26; color: #f0f5f9; "
+                "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+            )
+            row.addWidget(label, 1)
+            row.addWidget(spin)
+            info_layout.addLayout(row)
+            return spin
+
+        iota_heading = QLabel("IOTA AVAILABLE")
+        iota_heading.setStyleSheet("font-weight: 600; color: #8fa8b9; margin-top: 5px;")
+        info_layout.addWidget(iota_heading)
+        self.iota_spin = add_condition_row("Number of Iota", 0, 999, 0)
+
+        penalties_heading = QLabel("PENALTY TOLERANCES")
+        penalties_heading.setStyleSheet("font-weight: 600; color: #8fa8b9; margin-top: 8px;")
+        info_layout.addWidget(penalties_heading)
+        self.out_of_bounds_spin = add_condition_row("Out of Bounds", 0, 999, 0)
+        self.overlap_spin = add_condition_row("Overlap", 0, 999, 0)
+        self.disconnect_spin = add_condition_row("Disconnect", 0, 999, 0)
+
+        region_heading = QLabel("SELECTED REGION STATS")
+        region_heading.setStyleSheet("font-weight: 600; color: #8fa8b9; margin-top: 10px;")
+        info_layout.addWidget(region_heading)
+
+        self.selected_region_label = QLabel("No region selected")
+        self.selected_region_label.setWordWrap(True)
+        self.selected_region_label.setStyleSheet("color: #aab9c7;")
+        info_layout.addWidget(self.selected_region_label)
+
+        def add_region_stat_row(label_text, minimum, maximum):
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setStyleSheet("color: #c5d2dd;")
+            spin = QSpinBox()
+            spin.setRange(minimum, maximum)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+            spin.setMinimumWidth(76)
+            spin.setStyleSheet(
+                "QSpinBox { background: #0f1b26; color: #f0f5f9; "
+                "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+            )
+            row.addWidget(label, 1)
+            row.addWidget(spin)
+            info_layout.addLayout(row)
+            return spin
+
+        self.region_power_spin = add_region_stat_row("Power", 0, 10000)
+        self.region_defence_spin = add_region_stat_row("Defence", 0, 10000)
+        self.region_trait_spin = add_region_stat_row("Trait slots", 0, 3)
+
+        def add_region_range_row(label_text):
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setStyleSheet("color: #c5d2dd;")
+            spin = QSpinBox()
+            spin.setRange(0, 5)
+            spin.setValue(0)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+            spin.setMinimumWidth(76)
+            spin.setStyleSheet(
+                "QSpinBox { background: #0f1b26; color: #f0f5f9; "
+                "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+            )
+            row.addWidget(label, 1)
+            row.addWidget(spin)
+            info_layout.addLayout(row)
+            return spin
+
+        self.region_left_range_spin = add_region_range_row("Left range")
+        self.region_right_range_spin = add_region_range_row("Right range")
+
+        colour_row = QHBoxLayout()
+        colour_label = QLabel("Colour change")
+        colour_label.setStyleSheet("color: #c5d2dd;")
+        self.region_colour_change = QComboBox()
+        self.region_colour_change.addItems(["None"] + [name for name, _ in PALETTE])
+        self.region_colour_change.setStyleSheet(
+            "QComboBox { background: #0f1b26; color: #f0f5f9; "
+            "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+        )
+        colour_row.addWidget(colour_label, 1)
+        colour_row.addWidget(self.region_colour_change)
+        info_layout.addLayout(colour_row)
+
+        for control in (
+            self.region_power_spin, self.region_defence_spin, self.region_trait_spin,
+            self.region_left_range_spin, self.region_right_range_spin, self.region_colour_change
+        ):
+            if isinstance(control, QSpinBox):
+                control.valueChanged.connect(self.save_selected_region_stats)
+            else:
+                control.currentTextChanged.connect(self.save_selected_region_stats)
+
+        info_layout.addSpacing(10)
+        controls_heading = QLabel("CONTROLS")
+        controls_heading.setStyleSheet("font-weight: 600; color: #8fa8b9;")
+        info_layout.addWidget(controls_heading)
         controls = QLabel(
             "A  Bounds mode\n"
             "S  Paint mode\n"
-            "D  Pan mode\n"
-            "Left-drag  Use selected tool\n"
+            "D  Select mode\n"
+            "Left-click  Select a coloured region\n"
             "Right-drag  Pan\n"
             "Eraser  Remove bounds or colour\n"
             "Mouse wheel  Zoom\n"
@@ -495,8 +678,110 @@ class MainWindow(QMainWindow):
         body.addWidget(info)
 
         self.canvas = HexCanvas()
+        self.canvas.region_selected.connect(self.load_selected_region_stats)
         body.addWidget(self.canvas, 1)
+
+        # Desired outcome panel: each checked requirement is enforced together.
+        desired = QFrame()
+        desired.setObjectName("panel")
+        desired.setFixedWidth(250)
+        desired_layout = QVBoxLayout(desired)
+        desired_layout.setContentsMargins(12, 12, 12, 12)
+        desired_layout.setSpacing(9)
+
+        desired_heading = QLabel("DESIRED OUTCOME")
+        desired_heading.setStyleSheet("font-size: 13px; font-weight: 700; color: #e7edf4;")
+        desired_layout.addWidget(desired_heading)
+
+        desired_note = QLabel("Enable each requirement the solver must satisfy.")
+        desired_note.setWordWrap(True)
+        desired_note.setStyleSheet("color: #8fa8b9;")
+        desired_layout.addWidget(desired_note)
+
+        def add_target_row(label_text, minimum, maximum, default=0):
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setStyleSheet("color: #c5d2dd;")
+            spin = QSpinBox()
+            spin.setRange(minimum, maximum)
+            spin.setValue(default)
+            spin.setMinimumWidth(64)
+            spin.setStyleSheet(
+                "QSpinBox { background: #0f1b26; color: #f0f5f9; "
+                "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+            )
+            row.addWidget(label, 1)
+            row.addWidget(spin)
+            desired_layout.addLayout(row)
+            return spin
+
+        # Zero means the requirement is not requested.
+        self.trait_target_spin = add_target_row("Trait slots", 0, 3, 0)
+        self.left_range_spin = add_target_row("Left range", 0, 5, 0)
+        self.right_range_spin = add_target_row("Right range", 0, 5, 0)
+
+        colour_row = QHBoxLayout()
+        colour_label = QLabel("Colour change")
+        colour_label.setStyleSheet("color: #c5d2dd;")
+        self.colour_change_combo = QComboBox()
+        self.colour_change_combo.addItems(["None"] + [name for name, _ in PALETTE])
+        self.colour_change_combo.setCurrentText("None")
+        self.colour_change_combo.setStyleSheet(
+            "QComboBox { background: #0f1b26; color: #f0f5f9; "
+            "border: 1px solid #496174; border-radius: 4px; padding: 4px; }"
+        )
+        colour_row.addWidget(colour_label, 1)
+        colour_row.addWidget(self.colour_change_combo)
+        desired_layout.addLayout(colour_row)
+
+        desired_layout.addStretch()
+        self.calculate_button = QPushButton("Calculate")
+        self.calculate_button.setMinimumHeight(38)
+        self.calculate_button.setStyleSheet(
+            "QPushButton { background: #287b68; border: 1px solid #55ad96; "
+            "border-radius: 5px; padding: 8px 12px; color: white; font-weight: 700; }"
+            "QPushButton:hover { background: #32947c; }"
+        )
+        self.calculate_button.clicked.connect(self.calculate_solution)
+        desired_layout.addWidget(self.calculate_button)
+        body.addWidget(desired)
         root_layout.addLayout(body, 1)
+
+        # Piece availability sits below the board and spans the main workspace.
+        pieces_panel = QFrame()
+        pieces_panel.setObjectName("panel")
+        pieces_layout = QVBoxLayout(pieces_panel)
+        pieces_layout.setContentsMargins(12, 8, 12, 8)
+        pieces_layout.setSpacing(6)
+
+        pieces_heading = QLabel("PIECES AVAILABLE")
+        pieces_heading.setStyleSheet("font-size: 13px; font-weight: 700; color: #e7edf4;")
+        pieces_layout.addWidget(pieces_heading)
+
+        pieces_grid = QHBoxLayout()
+        pieces_grid.setSpacing(18)
+        self.piece_availability = {}
+        for colour_name, _ in PALETTE:
+            colour_column = QVBoxLayout()
+            colour_label = QLabel(colour_name)
+            colour_label.setStyleSheet("font-weight: 600; color: #c5d2dd;")
+            colour_column.addWidget(colour_label)
+
+            base_check = QCheckBox("Base")
+            extended_check = QCheckBox("Extended")
+            base_check.setChecked(True)
+            extended_check.setChecked(True)
+            colour_column.addWidget(base_check)
+            colour_column.addWidget(extended_check)
+            pieces_grid.addLayout(colour_column)
+            self.piece_availability[colour_name] = {
+                "base": base_check,
+                "extended": extended_check,
+            }
+
+        pieces_grid.addStretch(1)
+        pieces_layout.addLayout(pieces_grid)
+        root_layout.addWidget(pieces_panel)
 
         footer = QHBoxLayout()
         self.status = QLabel("Bounds mode — draw a closed outline to fill its interior. Eraser removes bounds or colour.")
@@ -513,6 +798,9 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(footer)
 
         self.setCentralWidget(root)
+        self._loading_presets = False
+        self.preset_file = Path(__file__).with_name("card_presets.json")
+        self.refresh_card_presets()
         self._make_actions()
         self.setStyleSheet("""
             QMainWindow, QWidget { background: #0c141d; color: #e7edf4; }
@@ -554,7 +842,7 @@ class MainWindow(QMainWindow):
         descriptions = {
             "bounds": "Bounds mode — draw closed outlines to fill islands; eraser removes playable cells.",
             "paint": "Paint mode — colour playable cells; select Eraser to remove colour.",
-            "pan": "Pan mode — left-drag to move; right-drag pans in any mode.",
+            "select": "Select mode — click a coloured region to edit its stats; right-drag pans.",
         }
         self.status.setText(descriptions[mode])
 
@@ -575,7 +863,7 @@ class MainWindow(QMainWindow):
             ("Undo", "Ctrl+Z", self.canvas.undo),
             ("Redo", "Ctrl+Y", self.canvas.redo),
             ("Paint mode", "S", lambda: self.select_mode("paint")),
-            ("Pan mode", "D", lambda: self.select_mode("pan")),
+            ("Select mode", "D", lambda: self.select_mode("select")),
             ("Bounds mode", "A", lambda: self.select_mode("bounds")),
         ]
         for name, shortcut, callback in actions:
@@ -584,12 +872,268 @@ class MainWindow(QMainWindow):
             action.triggered.connect(callback)
             self.addAction(action)
 
+    def get_conditions(self):
+        return {
+            "iota_available": self.iota_spin.value(),
+            "penalties": {
+                "out_of_bounds": self.out_of_bounds_spin.value(),
+                "overlap": self.overlap_spin.value(),
+                "disconnect": self.disconnect_spin.value(),
+            },
+            "piece_availability": {
+                colour: {
+                    "base": controls["base"].isChecked(),
+                    "extended": controls["extended"].isChecked(),
+                }
+                for colour, controls in self.piece_availability.items()
+            },
+            "region_stats": {
+                f"{q},{r}": stats for (q, r), stats in self.canvas.region_stats.items()
+            },
+            "desired_outcome": {
+                "trait_slots": self.trait_target_spin.value(),
+                "left_range": self.left_range_spin.value(),
+                "right_range": self.right_range_spin.value(),
+                "colour_change": self.colour_change_combo.currentText(),
+            },
+        }
+
+    def set_conditions(self, conditions):
+        penalties = conditions.get("penalties", {})
+        self.iota_spin.setValue(int(conditions.get("iota_available", 0)))
+        self.out_of_bounds_spin.setValue(int(penalties.get("out_of_bounds", 0)))
+        self.overlap_spin.setValue(int(penalties.get("overlap", 0)))
+        self.disconnect_spin.setValue(int(penalties.get("disconnect", 0)))
+
+        availability = conditions.get("piece_availability", {})
+        for colour, controls in self.piece_availability.items():
+            saved = availability.get(colour, {})
+            controls["base"].setChecked(bool(saved.get("base", True)))
+            controls["extended"].setChecked(bool(saved.get("extended", True)))
+
+        self.canvas.region_stats = {}
+        for key, stats in conditions.get("region_stats", {}).items():
+            try:
+                q_text, r_text = key.split(",", 1)
+                self.canvas.region_stats[(int(q_text), int(r_text))] = dict(stats)
+            except (ValueError, TypeError):
+                continue
+
+        desired = conditions.get("desired_outcome", {})
+        self.trait_target_spin.setValue(int(desired.get("trait_slots", 0)))
+        self.left_range_spin.setValue(int(desired.get("left_range", 0)))
+        self.right_range_spin.setValue(int(desired.get("right_range", 0)))
+        colour_name = desired.get("colour_change", "None")
+        index = self.colour_change_combo.findText(colour_name)
+        self.colour_change_combo.setCurrentIndex(index if index >= 0 else 0)
+
+    def load_selected_region_stats(self, region, anchor):
+        self._loading_region_stats = True
+        self._selected_region_anchor = anchor
+        if not region:
+            self.selected_region_label.setText("No coloured region selected")
+            values = {}
+        else:
+            colour_value = self.canvas.cells.get(anchor)
+            colour_name = next(
+                (name for name, value in PALETTE if value.lower() == str(colour_value).lower()),
+                "Unknown"
+            )
+            self.selected_region_label.setText(
+                f"{colour_name} region — {len(region)} cell(s)"
+            )
+            values = self.canvas.region_stats.get(anchor, {})
+
+        self.region_power_spin.setValue(int(values.get("power", 0)))
+        self.region_defence_spin.setValue(int(values.get("defence", 0)))
+        self.region_trait_spin.setValue(int(values.get("trait", 0)))
+        self.region_left_range_spin.setValue(
+            int(values.get("left_range", values.get("range_value", 0)
+                           if values.get("range_side") == "Left" else 0))
+        )
+        self.region_right_range_spin.setValue(
+            int(values.get("right_range", values.get("range_value", 0)
+                           if values.get("range_side") == "Right" else 0))
+        )
+        self.region_colour_change.setCurrentText(values.get("colour_change", "None"))
+        enabled = bool(region)
+        for control in (
+            self.region_power_spin, self.region_defence_spin, self.region_trait_spin,
+            self.region_left_range_spin, self.region_right_range_spin, self.region_colour_change
+        ):
+            control.setEnabled(enabled)
+        self._loading_region_stats = False
+
+    def save_selected_region_stats(self, *_):
+        if getattr(self, "_loading_region_stats", False):
+            return
+        anchor = getattr(self, "_selected_region_anchor", None)
+        if anchor is None or not self.canvas.selected_region:
+            return
+        self.canvas.region_stats[anchor] = {
+            "power": self.region_power_spin.value(),
+            "defence": self.region_defence_spin.value(),
+            "trait": self.region_trait_spin.value(),
+            "left_range": self.region_left_range_spin.value(),
+            "right_range": self.region_right_range_spin.value(),
+            "colour_change": self.region_colour_change.currentText(),
+        }
+
+    def _read_card_presets(self):
+        if not self.preset_file.exists():
+            return {}
+        try:
+            data = json.loads(self.preset_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read card presets: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Card preset file has an invalid format.")
+        return data
+
+    def _write_card_presets(self, presets):
+        self.preset_file.write_text(
+            json.dumps(presets, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def refresh_card_presets(self, selected_name=None):
+        presets = self._read_card_presets()
+        self._loading_presets = True
+        self.preset_combo.clear()
+        self.preset_combo.addItem("Select saved card…")
+        for name in sorted(presets, key=str.casefold):
+            self.preset_combo.addItem(name)
+        index = self.preset_combo.findText(selected_name) if selected_name else 0
+        self.preset_combo.setCurrentIndex(max(0, index))
+        self._loading_presets = False
+
+    def save_card_preset(self):
+        name = self.preset_name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Card name required", "Enter a name for this card preset.")
+            self.preset_name_edit.setFocus()
+            return
+
+        try:
+            presets = self._read_card_presets()
+            if name in presets:
+                answer = QMessageBox.question(
+                    self,
+                    "Overwrite card preset?",
+                    f'A card preset named "{name}" already exists. Overwrite it?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+
+            presets[name] = {
+                "playable_cells": [
+                    {"q": q, "r": r} for q, r in sorted(self.canvas.playable_cells)
+                ],
+                "cells": [
+                    {"q": q, "r": r, "colour": colour}
+                    for (q, r), colour in sorted(self.canvas.cells.items())
+                ],
+                "region_stats": {
+                    f"{q},{r}": stats
+                    for (q, r), stats in self.canvas.region_stats.items()
+                },
+            }
+            self._write_card_presets(presets)
+            self.refresh_card_presets(name)
+            self.status.setText(f'Saved card preset: {name}')
+        except Exception as exc:
+            QMessageBox.critical(self, "Preset save failed", str(exc))
+
+    def delete_card_preset(self):
+        name = self.preset_combo.currentText()
+        if not name or name == "Select saved card…":
+            QMessageBox.information(
+                self, "No preset selected", "Select a saved card preset to delete."
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Delete card preset?",
+            f'Are you sure you want to permanently delete "{name}"?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            presets = self._read_card_presets()
+            if name not in presets:
+                self.refresh_card_presets()
+                return
+            del presets[name]
+            self._write_card_presets(presets)
+            self.refresh_card_presets()
+            self.preset_name_edit.clear()
+            self.status.setText(f'Deleted card preset: {name}')
+        except Exception as exc:
+            QMessageBox.critical(self, "Preset deletion failed", str(exc))
+
+    def load_card_preset(self, name):
+        if self._loading_presets or not name or name == "Select saved card…":
+            return
+        try:
+            presets = self._read_card_presets()
+            preset = presets.get(name)
+            if preset is None:
+                return
+
+            cells = {}
+            for cell in preset.get("cells", []):
+                q, r = cell["q"], cell["r"]
+                if not isinstance(q, int) or not isinstance(r, int) or not self.canvas._inside_grid(q, r):
+                    raise ValueError("Preset contains invalid cell coordinates.")
+                colour = cell["colour"]
+                if colour not in {value for _, value in PALETTE}:
+                    raise ValueError("Preset contains an unknown cell colour.")
+                cells[(q, r)] = colour
+
+            playable = set()
+            for cell in preset.get("playable_cells", []):
+                q, r = cell["q"], cell["r"]
+                if not isinstance(q, int) or not isinstance(r, int) or not self.canvas._inside_grid(q, r):
+                    raise ValueError("Preset contains invalid playable-cell coordinates.")
+                playable.add((q, r))
+
+            region_stats = {}
+            for key, stats in preset.get("region_stats", {}).items():
+                q_text, r_text = key.split(",", 1)
+                anchor = (int(q_text), int(r_text))
+                if anchor not in cells:
+                    continue
+                region_stats[anchor] = dict(stats)
+
+            self.canvas._snapshot()
+            self.canvas.cells = cells
+            self.canvas.playable_cells = playable
+            self.canvas.region_stats = region_stats
+            self.canvas.selected_region = set()
+            self.canvas._history.clear()
+            self.canvas._redo.clear()
+            self.canvas.viewport().update()
+            self.load_selected_region_stats(set(), None)
+            self.preset_name_edit.setText(name)
+            self.status.setText(f'Loaded card preset: {name}')
+        except Exception as exc:
+            QMessageBox.critical(self, "Preset load failed", str(exc))
+
+    def calculate_solution(self):
+        self.status.setText(
+            "Calculate requested — solver implementation is the next development step."
+        )
+
     def save_board(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save hex board", "board.json", "JSON files (*.json)")
         if not path:
             return
         try:
-            self.canvas.save_file(path)
+            self.canvas.save_file(path, self.get_conditions())
             self.status.setText(f"Saved: {Path(path).name}")
         except Exception as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
@@ -599,7 +1143,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            self.canvas.load_file(path)
+            conditions = self.canvas.load_file(path)
+            self.set_conditions(conditions)
             self.status.setText(f"Loaded: {Path(path).name}")
         except Exception as exc:
             QMessageBox.critical(self, "Open failed", str(exc))
