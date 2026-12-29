@@ -1,21 +1,23 @@
 import json
 import math
 import sys
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtGui import QAction, QColor, QBrush, QPen, QPainter
+from PySide6.QtGui import QAction, QColor, QBrush, QPen, QPainter, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QPushButton, QToolButton, QVBoxLayout,
-    QWidget, QGraphicsView, QGraphicsScene
+    QWidget, QGraphicsView, QGraphicsScene, QSizePolicy,
 )
 
 
 # Flat-top hexagons, using axial coordinates (q, r).
-# The board is stored in logical coordinates; screen pixels are only for rendering.
 HEX_SIZE = 28.0
 SQRT3 = math.sqrt(3.0)
+GRID_MIN = -50
+GRID_MAX = 49  # 100 x 100 logical cells
 
 PALETTE = [
     ("Red", "#d43d55"),
@@ -23,23 +25,18 @@ PALETTE = [
     ("Green", "#168d76"),
     ("Cyan", "#168ca9"),
     ("Purple", "#9144a8"),
-    ("Grey", "#778696"),
 ]
+
+DIRECTIONS = ((1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1))
 
 
 def axial_to_pixel(q: int, r: int, size: float) -> QPointF:
-    """Return the centre of a flat-top hex in scene coordinates."""
-    x = size * 1.5 * q
-    y = size * SQRT3 * (r + q / 2.0)
-    return QPointF(x, y)
+    return QPointF(size * 1.5 * q, size * SQRT3 * (r + q / 2.0))
 
 
 def pixel_to_axial(x: float, y: float, size: float) -> tuple[int, int]:
-    """Convert scene coordinates to the nearest axial hex coordinate."""
     qf = (2.0 / 3.0 * x) / size
     rf = (-1.0 / 3.0 * x + SQRT3 / 3.0 * y) / size
-
-    # Cube-coordinate rounding.
     xf, zf = qf, rf
     yf = -xf - zf
     rx, ry, rz = round(xf), round(yf), round(zf)
@@ -57,29 +54,53 @@ class HexCanvas(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setScene(QGraphicsScene(self))
-        self.setSceneRect(-100000, -100000, 200000, 200000)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setBackgroundBrush(QBrush(QColor("#101923")))
+        # Keep the canvas clean; panning still works, but scrollbars are hidden.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.cells: dict[tuple[int, int], str] = {}
+        self.playable_cells: set[tuple[int, int]] = set()
         self.active_colour = PALETTE[0][1]
-        self.paint_mode = "paint"
+        self.erase_mode = False
+        self.mode = "bounds"
         self.hex_size = HEX_SIZE
         self._panning = False
         self._pan_start = None
+        self._drawing = False
+        self._stroke_cells = set()
+        self._playable_before_stroke = set()
         self._history = []
         self._redo = []
+
+        # Tight scene bounds for the finite 100 x 100 axial grid.
+        corners = [
+            axial_to_pixel(q, r, self.hex_size)
+            for q, r in (
+                (GRID_MIN, GRID_MIN), (GRID_MIN, GRID_MAX),
+                (GRID_MAX, GRID_MIN), (GRID_MAX, GRID_MAX),
+            )
+        ]
+        xs = [p.x() for p in corners]
+        ys = [p.y() for p in corners]
+        pad = self.hex_size * 2
+        self.setSceneRect(QRectF(
+            min(xs) - pad, min(ys) - pad,
+            max(xs) - min(xs) + 2 * pad,
+            max(ys) - min(ys) + 2 * pad,
+        ))
 
         self.setMinimumSize(600, 450)
         self.resetTransform()
         self.centerOn(0, 0)
 
     def _snapshot(self):
-        self._history.append(dict(self.cells))
+        self._history.append((dict(self.cells), set(self.playable_cells)))
         if len(self._history) > 100:
             self._history.pop(0)
         self._redo.clear()
@@ -87,29 +108,107 @@ class HexCanvas(QGraphicsView):
     def undo(self):
         if not self._history:
             return
-        self._redo.append(dict(self.cells))
-        self.cells = self._history.pop()
+        self._redo.append((dict(self.cells), set(self.playable_cells)))
+        self.cells, self.playable_cells = self._history.pop()
         self.viewport().update()
 
     def redo(self):
         if not self._redo:
             return
-        self._history.append(dict(self.cells))
-        self.cells = self._redo.pop()
+        self._history.append((dict(self.cells), set(self.playable_cells)))
+        self.cells, self.playable_cells = self._redo.pop()
         self.viewport().update()
 
     def set_colour(self, colour: str):
         self.active_colour = colour
-        self.paint_mode = "paint"
+        self.erase_mode = False
+        self.set_mode("paint")
 
-    def set_erase(self):
-        self.paint_mode = "erase"
+    def set_mode(self, mode: str):
+        self.mode = mode
+        self.setCursor(
+            Qt.CursorShape.OpenHandCursor if mode == "pan" else Qt.CursorShape.ArrowCursor
+        )
 
+    def _inside_grid(self, q: int, r: int) -> bool:
+        return GRID_MIN <= q <= GRID_MAX and GRID_MIN <= r <= GRID_MAX
+
+    def _fill_enclosed_regions(self, changed_cells):
+        """Fill enclosed regions belonging to the boundary just modified."""
+        if not changed_cells:
+            return
+
+        # Find all existing playable cells connected to the modified stroke.
+        component = set(changed_cells) & self.playable_cells
+        queue = deque(component)
+
+        while queue:
+            q, r = queue.popleft()
+
+            for dq, dr in DIRECTIONS:
+                neighbour = (q + dq, r + dr)
+
+                if neighbour in self.playable_cells and neighbour not in component:
+                    component.add(neighbour)
+                    queue.append(neighbour)
+
+        if not component:
+            return
+
+        # Establish a local bounding box around this component.
+        q_values = [q for q, _ in component]
+        r_values = [r for _, r in component]
+
+        q_min = max(GRID_MIN, min(q_values) - 1)
+        q_max = min(GRID_MAX, max(q_values) + 1)
+        r_min = max(GRID_MIN, min(r_values) - 1)
+        r_max = min(GRID_MAX, max(r_values) + 1)
+
+        # Flood-fill from the edges, treating only this component as walls.
+        outside = set()
+        flood = deque()
+
+        for q in range(q_min, q_max + 1):
+            for key in ((q, r_min), (q, r_max)):
+                if key not in component and key not in outside:
+                    outside.add(key)
+                    flood.append(key)
+
+        for r in range(r_min, r_max + 1):
+            for key in ((q_min, r), (q_max, r)):
+                if key not in component and key not in outside:
+                    outside.add(key)
+                    flood.append(key)
+
+        while flood:
+            q, r = flood.popleft()
+
+            for dq, dr in DIRECTIONS:
+                neighbour = (q + dq, r + dr)
+                nq, nr = neighbour
+
+                if (
+                    q_min <= nq <= q_max
+                    and r_min <= nr <= r_max
+                    and neighbour not in component
+                    and neighbour not in outside
+                ):
+                    outside.add(neighbour)
+                    flood.append(neighbour)
+
+        # Fill enclosed cells, but only within this component's bounding box.
+        for q in range(q_min, q_max + 1):
+            for r in range(r_min, r_max + 1):
+                key = (q, r)
+
+                if key not in outside and key not in self.playable_cells:
+                    self.playable_cells.add(key)
     def save_file(self, path: str):
         data = {
             "format": "in-falsus-hex-board",
-            "version": 1,
+            "version": 2,
             "hex_orientation": "flat-top",
+            "playable_cells": [{"q": q, "r": r} for q, r in sorted(self.playable_cells)],
             "cells": [
                 {"q": q, "r": r, "colour": colour}
                 for (q, r), colour in sorted(self.cells.items())
@@ -123,55 +222,63 @@ class HexCanvas(QGraphicsView):
             raise ValueError("This file is not an In Falsus hex board.")
         loaded = {}
         for cell in data.get("cells", []):
-            colour = cell["colour"]
-            if not isinstance(cell["q"], int) or not isinstance(cell["r"], int):
-                raise ValueError("Invalid cell coordinates.")
-            loaded[(cell["q"], cell["r"])] = colour
+            q, r = cell["q"], cell["r"]
+            if not isinstance(q, int) or not isinstance(r, int) or not self._inside_grid(q, r):
+                raise ValueError("Invalid or out-of-range cell coordinates in file.")
+            loaded[(q, r)] = cell["colour"]
+        playable = set()
+        for cell in data.get("playable_cells", []):
+            q, r = cell.get("q"), cell.get("r")
+            if not isinstance(q, int) or not isinstance(r, int) or not self._inside_grid(q, r):
+                raise ValueError("Invalid or out-of-range playable-cell coordinates in file.")
+            playable.add((q, r))
+        if "playable_cells" not in data:
+            playable = set(loaded)
         self._snapshot()
         self.cells = loaded
+        self.playable_cells = playable
         self.viewport().update()
 
     def _hex_polygon(self, centre: QPointF, size: float):
-        points = []
-        for i in range(6):
-            angle = math.radians(60 * i)
-            points.append(QPointF(
-                centre.x() + size * math.cos(angle),
-                centre.y() + size * math.sin(angle)
-            ))
-        return points
+        return [
+            QPointF(
+                centre.x() + size * math.cos(math.radians(60 * i)),
+                centre.y() + size * math.sin(math.radians(60 * i)),
+            )
+            for i in range(6)
+        ]
 
     def drawBackground(self, painter: QPainter, rect: QRectF):
         painter.fillRect(rect, QColor("#101923"))
-
-        # Draw only the hexes visible in the viewport.
-        tl = self.mapToScene(0, 0)
-        br = self.mapToScene(self.viewport().width(), self.viewport().height())
-        size = self.hex_size
-        q_min, r_min = pixel_to_axial(tl.x(), tl.y(), size)
-        q_max, r_max = pixel_to_axial(br.x(), br.y(), size)
-        margin = 5
-        q0, q1 = min(q_min, q_max) - margin, max(q_min, q_max) + margin
-        r0, r1 = min(r_min, r_max) - margin, max(r_min, r_max) + margin
+        corners = [
+            self.mapToScene(0, 0),
+            self.mapToScene(self.viewport().width(), 0),
+            self.mapToScene(0, self.viewport().height()),
+            self.mapToScene(self.viewport().width(), self.viewport().height()),
+        ]
+        axial = [pixel_to_axial(p.x(), p.y(), self.hex_size) for p in corners]
+        q0 = max(GRID_MIN, min(q for q, _ in axial) - 3)
+        q1 = min(GRID_MAX, max(q for q, _ in axial) + 3)
+        r0 = max(GRID_MIN, min(r for _, r in axial) - 3)
+        r1 = min(GRID_MAX, max(r for _, r in axial) + 3)
 
         painter.save()
-        painter.setPen(QPen(QColor("#263746"), 1.0))
-        painter.setBrush(QBrush(QColor("#14212d")))
         for q in range(q0, q1 + 1):
             for r in range(r0, r1 + 1):
-                centre = axial_to_pixel(q, r, size)
-                polygon = self._hex_polygon(centre, size * 0.96)
-                from PySide6.QtGui import QPolygonF
-                painter.drawPolygon(QPolygonF(polygon))
+                centre = axial_to_pixel(q, r, self.hex_size)
+                if (q, r) in self.playable_cells:
+                    fill, edge = QColor("#263d4b"), QColor("#6d8799")
+                else:
+                    fill, edge = QColor("#111b25"), QColor("#263746")
+                painter.setPen(QPen(edge, 1.0))
+                painter.setBrush(QBrush(fill))
+                painter.drawPolygon(QPolygonF(self._hex_polygon(centre, self.hex_size * 0.96)))
 
-        # Coloured cells.
         for (q, r), colour in self.cells.items():
-            centre = axial_to_pixel(q, r, size)
-            from PySide6.QtGui import QPolygonF
+            centre = axial_to_pixel(q, r, self.hex_size)
             painter.setPen(QPen(QColor("#d8e1ea"), 1.2))
             painter.setBrush(QBrush(QColor(colour)))
-            painter.drawPolygon(QPolygonF(self._hex_polygon(centre, size * 0.91)))
-
+            painter.drawPolygon(QPolygonF(self._hex_polygon(centre, self.hex_size * 0.91)))
         painter.restore()
 
     def _apply_at(self, viewport_pos):
@@ -179,27 +286,54 @@ class HexCanvas(QGraphicsView):
         q, r = pixel_to_axial(scene_pos.x(), scene_pos.y(), self.hex_size)
         key = (q, r)
 
-        if self.paint_mode == "erase":
-            if key in self.cells:
-                self._snapshot()
-                del self.cells[key]
-                self.viewport().update()
-        else:
-            if self.cells.get(key) != self.active_colour:
-                self._snapshot()
+        if not self._inside_grid(q, r):
+            return
+
+        changed = False
+
+        if self.mode == "bounds":
+            if self.erase_mode:
+                if key in self.playable_cells:
+                    self.playable_cells.discard(key)
+                    self.cells.pop(key, None)
+                    changed = True
+            else:
+                if key not in self.playable_cells:
+                    self.playable_cells.add(key)
+                    self._stroke_cells.add(key)
+                    changed = True
+
+        elif self.mode == "paint" and key in self.playable_cells:
+            if self.erase_mode:
+                if key in self.cells:
+                    self.cells.pop(key, None)
+                    changed = True
+            elif self.cells.get(key) != self.active_colour:
                 self.cells[key] = self.active_colour
-                self.viewport().update()
+                changed = True
+
+        if changed:
+            self.viewport().update()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if event.button() == Qt.MouseButton.RightButton:
             self._panning = True
             self._pan_start = event.position().toPoint()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
-        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
-            if event.button() == Qt.MouseButton.RightButton:
-                self.paint_mode = "erase"
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self.mode == "pan":
+                self._panning = True
+                self._pan_start = event.position().toPoint()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+            self._snapshot()
+            self._drawing = True
+            self._stroke_cells = set()
+            self._playable_before_stroke = set(self.playable_cells)
             self._apply_at(event.position().toPoint())
             event.accept()
             return
@@ -210,30 +344,32 @@ class HexCanvas(QGraphicsView):
             current = event.position().toPoint()
             delta = current - self._pan_start
             self._pan_start = current
-            self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - delta.x()
-            )
-            self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - delta.y()
-            )
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             event.accept()
             return
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            self._apply_at(event.position().toPoint())
-        elif event.buttons() & Qt.MouseButton.RightButton:
-            self.paint_mode = "erase"
+        if self._drawing and (event.buttons() & Qt.MouseButton.LeftButton):
             self._apply_at(event.position().toPoint())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.MiddleButton:
-            self._panning = False
-            self._pan_start = None
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+        if event.button() == Qt.MouseButton.LeftButton and self._drawing:
+            self._drawing = False
+            if self.mode == "bounds" and not self.erase_mode:
+                self._fill_enclosed_regions(self._stroke_cells)
+                self.viewport().update()
+            self._stroke_cells.clear()
+            self._playable_before_stroke.clear()
             event.accept()
             return
-        if event.button() == Qt.MouseButton.RightButton:
-            self.paint_mode = "paint"
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) and self._panning:
+            self._panning = False
+            self._pan_start = None
+            self.setCursor(
+                Qt.CursorShape.OpenHandCursor if self.mode == "pan" else Qt.CursorShape.ArrowCursor
+            )
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
@@ -243,16 +379,17 @@ class HexCanvas(QGraphicsView):
             self.scale(factor, factor)
 
     def clear_board(self):
-        if self.cells:
+        if self.cells or self.playable_cells:
             self._snapshot()
             self.cells.clear()
+            self.playable_cells.clear()
             self.viewport().update()
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("In Falsus — Hexagonal Puzzle Editor")
+        self.setWindowTitle("In Falsus Editor")
         self.resize(1280, 820)
 
         root = QWidget()
@@ -264,37 +401,76 @@ class MainWindow(QMainWindow):
         title.setStyleSheet("font-size: 16px; font-weight: 700; color: #e7edf4; padding: 5px;")
         root_layout.addWidget(title)
 
-        palette_frame = QFrame()
-        palette_frame.setObjectName("panel")
-        palette_layout = QHBoxLayout(palette_frame)
-        palette_layout.setContentsMargins(10, 8, 10, 8)
-        palette_layout.addWidget(QLabel("PALETTE"))
+        toolbar = QFrame()
+        toolbar.setObjectName("panel")
+        toolbar_layout = QHBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(10, 8, 10, 8)
+        toolbar_layout.setSpacing(8)
+
+        toolbar_layout.addWidget(QLabel("TOOLS"))
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_buttons = {}
+        for label, mode, shortcut in (
+            ("Bounds (A)", "bounds", "A"),
+            ("Paint (S)", "paint", "S"),
+            ("Pan (D)", "pan", "D"),
+        ):
+            button = QToolButton()
+            button.setText(label)
+            button.setCheckable(True)
+            button.setToolTip(f"{label} — press {shortcut}")
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            button.setStyleSheet("""
+                QToolButton { background: #263b4c; color: #f0f5f9; border: 2px solid #496174;
+                              border-radius: 7px; padding: 8px 12px; font-weight: 600; }
+                QToolButton:checked { background: #345b73; border: 2px solid #ffffff; }
+                QToolButton:hover { background: #3a5367; }
+            """)
+            button.clicked.connect(lambda checked=False, m=mode: self.select_mode(m))
+            self.mode_group.addButton(button)
+            toolbar_layout.addWidget(button, 1)
+            self.mode_buttons[mode] = button
+        self.mode_buttons["bounds"].setChecked(True)
+
+        toolbar_layout.addSpacing(12)
+        toolbar_layout.addWidget(QLabel("PALETTE"))
         self.palette_group = QButtonGroup(self)
         self.palette_group.setExclusive(True)
+        self.colour_buttons = {}
         for name, colour in PALETTE:
             button = QToolButton()
+            button.setText(name)
             button.setCheckable(True)
             button.setToolTip(name)
-            button.setText(name)
             button.setStyleSheet(
-                f"QToolButton {{ background: {colour}; color: white; border: 2px solid #263746; "
+                f"QToolButton {{ background: {colour}; color: #ffffff; border: 2px solid #263746; "
                 "border-radius: 7px; padding: 8px 12px; font-weight: 600; }"
                 "QToolButton:checked { border: 3px solid white; }"
             )
-            button.clicked.connect(lambda checked=False, c=colour: self.canvas.set_colour(c))
+            button.clicked.connect(lambda checked=False, c=colour: self.select_colour(c))
             self.palette_group.addButton(button)
-            palette_layout.addWidget(button)
-        self.palette_group.buttons()[0].setChecked(True)
+            toolbar_layout.addWidget(button)
+            self.colour_buttons[colour] = button
+        self.colour_buttons[PALETTE[0][1]].setChecked(True)
 
-        erase = QPushButton("Eraser")
-        erase.clicked.connect(self.canvas_erase)
-        palette_layout.addWidget(erase)
-        palette_layout.addStretch()
-        root_layout.addWidget(palette_frame)
+        self.eraser_button = QToolButton()
+        self.eraser_button.setText("Eraser")
+        self.eraser_button.setCheckable(True)
+        self.eraser_button.setToolTip("Erase colours in Paint mode or playable cells in Bounds mode")
+        self.eraser_button.setStyleSheet("""
+            QToolButton { background: #344454; color: #ffffff; border: 2px solid #71869a;
+                          border-radius: 7px; padding: 8px 12px; font-weight: 700; }
+            QToolButton:checked { background: #8a3946; color: #ffffff; border: 3px solid #ffffff; }
+            QToolButton:hover { background: #4a6074; color: #ffffff; }
+        """)
+        self.eraser_button.clicked.connect(self.select_eraser)
+        toolbar_layout.addWidget(self.eraser_button)
+        toolbar_layout.addStretch(1)
+        root_layout.addWidget(toolbar)
 
         body = QHBoxLayout()
         body.setSpacing(8)
-
         info = QFrame()
         info.setObjectName("panel")
         info.setFixedWidth(230)
@@ -304,9 +480,12 @@ class MainWindow(QMainWindow):
         info_layout.addSpacing(12)
         info_layout.addWidget(QLabel("CONTROLS"))
         controls = QLabel(
-            "Left click / drag  Paint\n"
-            "Right click / drag  Erase\n"
-            "Middle drag  Pan\n"
+            "A  Bounds mode\n"
+            "S  Paint mode\n"
+            "D  Pan mode\n"
+            "Left-drag  Use selected tool\n"
+            "Right-drag  Pan\n"
+            "Eraser  Remove bounds or colour\n"
             "Mouse wheel  Zoom\n"
             "Ctrl+Z / Ctrl+Y  Undo / redo"
         )
@@ -320,13 +499,13 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(body, 1)
 
         footer = QHBoxLayout()
-        self.status = QLabel("Ready — paint cells to define the board.")
+        self.status = QLabel("Bounds mode — draw a closed outline to fill its interior. Eraser removes bounds or colour.")
         footer.addWidget(self.status, 1)
         undo = QPushButton("Undo")
         undo.clicked.connect(self.canvas.undo)
         redo = QPushButton("Redo")
         redo.clicked.connect(self.canvas.redo)
-        clear = QPushButton("Clear grid")
+        clear = QPushButton("Clear board")
         clear.clicked.connect(self.confirm_clear)
         footer.addWidget(undo)
         footer.addWidget(redo)
@@ -344,16 +523,47 @@ class MainWindow(QMainWindow):
             QPushButton:hover { background: #345168; }
         """)
 
-    def canvas_erase(self):
-        self.canvas.set_erase()
-        self.status.setText("Eraser selected — right-click also erases.")
+    def select_colour(self, colour):
+        self.canvas.set_colour(colour)
+        self.eraser_button.setChecked(False)
+        self.select_mode("paint")
+
+    def select_eraser(self):
+        active = not self.canvas.erase_mode
+        self.canvas.erase_mode = active
+        self.eraser_button.setChecked(active)
+
+        if active:
+            self.status.setText(
+                "Eraser selected — removes playable cells in Bounds mode or colours in Paint mode."
+            )
+        else:
+            self.status.setText(
+                f"{self.canvas.mode.capitalize()} mode — eraser disabled."
+            )
+
+    def select_mode(self, mode):
+        # Bounds mode always starts with the normal drawing tool, not the eraser.
+        if mode == "bounds":
+            self.canvas.erase_mode = False
+            self.eraser_button.setChecked(False)
+        self.canvas.set_mode(mode)
+        self.canvas.erase_mode = False
+        self.eraser_button.setChecked(False)
+        self.mode_buttons[mode].setChecked(True)
+        descriptions = {
+            "bounds": "Bounds mode — draw closed outlines to fill islands; eraser removes playable cells.",
+            "paint": "Paint mode — colour playable cells; select Eraser to remove colour.",
+            "pan": "Pan mode — left-drag to move; right-drag pans in any mode.",
+        }
+        self.status.setText(descriptions[mode])
 
     def confirm_clear(self):
-        if not self.canvas.cells:
+        if not self.canvas.cells and not self.canvas.playable_cells:
             return
         answer = QMessageBox.question(
-            self, "Clear grid", "Remove every painted cell?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self, "Clear board", "Remove every painted cell and playable bound?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.canvas.clear_board()
@@ -364,6 +574,9 @@ class MainWindow(QMainWindow):
             ("Open", "Ctrl+O", self.open_board),
             ("Undo", "Ctrl+Z", self.canvas.undo),
             ("Redo", "Ctrl+Y", self.canvas.redo),
+            ("Paint mode", "S", lambda: self.select_mode("paint")),
+            ("Pan mode", "D", lambda: self.select_mode("pan")),
+            ("Bounds mode", "A", lambda: self.select_mode("bounds")),
         ]
         for name, shortcut, callback in actions:
             action = QAction(name, self)
@@ -372,9 +585,7 @@ class MainWindow(QMainWindow):
             self.addAction(action)
 
     def save_board(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save hex board", "board.json", "JSON files (*.json)"
-        )
+        path, _ = QFileDialog.getSaveFileName(self, "Save hex board", "board.json", "JSON files (*.json)")
         if not path:
             return
         try:
@@ -384,9 +595,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save failed", str(exc))
 
     def open_board(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open hex board", "", "JSON files (*.json)"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, "Open hex board", "", "JSON files (*.json)")
         if not path:
             return
         try:
