@@ -10,18 +10,14 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QPushButton, QToolButton, QVBoxLayout,
     QWidget, QGraphicsView, QGraphicsScene, QSizePolicy, QSpinBox, QCheckBox, QComboBox, QLineEdit,
+    QDialog, QListWidget, QListWidgetItem, QTextEdit,
 )
 
-from solver import (
-    Board,
-    Region,
-    RegionStats,
-    PenaltyTolerances,
-    DesiredOutcome,
-    available_piece_types,
-)
 
+from solver import Board, Region, RegionStats, PenaltyTolerances, DesiredOutcome, available_piece_types
 from search import solve, SearchConfig
+from solution_preview import SolutionPreviewDialog
+
 
 # Flat-top hexagons, using axial coordinates (q, r).
 HEX_SIZE = 28.0
@@ -1134,76 +1130,50 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Preset load failed", str(exc))
 
     def calculate_solution(self):
+        """Run the current search and open an inspectable placement preview."""
         try:
-            # 1. Validate board.
-            if not self.canvas.playable_cells:
-                QMessageBox.warning(
-                    self, "Empty board",
-                    "Draw the playable area before calculating."
-                )
-                return
-
-            if not self.canvas.cells:
-                QMessageBox.warning(
-                    self, "No regions",
-                    "Paint at least one coloured region before calculating."
-                )
-                return
-
-            # 2. Identify all connected same-colour regions.
-            remaining = set(self.canvas.cells)
             regions = []
+            visited = set()
 
-            while remaining:
-                start = min(remaining)
-                colour_hex = self.canvas.cells[start]
-
-                region_cells = self.canvas._region_at(start)
-                remaining -= region_cells
-
-                # The GUI stores region stats using the smallest coordinate
-                # as the region anchor.
-                anchor = min(region_cells)
-                raw_stats = self.canvas.region_stats.get(anchor, {})
-
-                colour_name = next(
-                    (
-                        name for name, value in PALETTE
-                        if value.lower() == colour_hex.lower()
-                    ),
-                    None,
-                )
-
-                if colour_name is None:
+            for cell, colour_hex in sorted(self.canvas.cells.items()):
+                if cell in visited:
                     continue
 
-                regions.append(
-                    Region(
-                        id=f"{colour_name}_{anchor[0]}_{anchor[1]}",
-                        colour=colour_name,
-                        cells=frozenset(region_cells),
-                        stats=RegionStats(
-                            power=int(raw_stats.get("power", 0)),
-                            defence=int(raw_stats.get("defence", 0)),
-                            trait_slots=int(raw_stats.get("trait", 0)),
-                            left_range=int(raw_stats.get("left_range", 0)),
-                            right_range=int(raw_stats.get("right_range", 0)),
-                            colour_change=raw_stats.get(
-                                "colour_change", "None"
-                            ),
-                        ),
-                    )
-                )
+                region_cells = self.canvas._region_at(cell)
+                if not region_cells:
+                    continue
+                visited.update(region_cells)
+                anchor = min(region_cells)
 
-            if not regions:
-                raise ValueError("No valid coloured regions were found.")
+                colour_name = next(
+                    (name for name, value in PALETTE
+                     if value.lower() == str(colour_hex).lower()),
+                    None,
+                )
+                if colour_name is None:
+                    raise ValueError(f"Unknown region colour: {colour_hex}")
+
+                values = self.canvas.region_stats.get(anchor, {})
+                stats = RegionStats(
+                    power=int(values.get("power", 0)),
+                    defence=int(values.get("defence", 0)),
+                    trait_slots=int(values.get("trait", 0)),
+                    left_range=int(values.get("left_range", 0)),
+                    right_range=int(values.get("right_range", 0)),
+                    colour_change=str(values.get("colour_change", "None")),
+                )
+                regions.append(Region(
+                    id=f"{colour_name}@{anchor[0]},{anchor[1]}",
+                    colour=colour_name,
+                    cells=frozenset(region_cells),
+                    stats=stats,
+                ))
 
             board = Board(
                 playable_cells=frozenset(self.canvas.playable_cells),
                 regions=tuple(regions),
             )
 
-            # 3. Read piece availability.
             availability = {
                 colour: {
                     "base": controls["base"].isChecked(),
@@ -1211,25 +1181,14 @@ class MainWindow(QMainWindow):
                 }
                 for colour, controls in self.piece_availability.items()
             }
-
             piece_types = available_piece_types(availability)
 
-            if not piece_types:
-                QMessageBox.warning(
-                    self, "No pieces enabled",
-                    "Enable at least one piece tier."
-                )
-                return
-
-            # 4. Read penalty tolerances.
             tolerances = PenaltyTolerances(
                 iota=self.iota_spin.value(),
                 out_of_bounds=self.out_of_bounds_spin.value(),
                 overlap=self.overlap_spin.value(),
                 disconnect=self.disconnect_spin.value(),
             )
-
-            # 5. Read desired outcome.
             desired = DesiredOutcome(
                 trait_slots=self.trait_target_spin.value(),
                 left_range=self.left_range_spin.value(),
@@ -1237,9 +1196,15 @@ class MainWindow(QMainWindow):
                 colour_change=self.colour_change_combo.currentText(),
             )
 
-            # 6. Run solver.
+            if not board.playable_cells:
+                raise ValueError("The board has no playable cells.")
+            if not board.regions:
+                raise ValueError("Paint at least one coloured region before calculating.")
+            if not piece_types:
+                raise ValueError("Enable at least one piece tier.")
+
             self.calculate_button.setEnabled(False)
-            self.status.setText("Searching for a solution...")
+            self.status.setText("Searching for a solution…")
             QApplication.processEvents()
 
             result = solve(
@@ -1247,70 +1212,49 @@ class MainWindow(QMainWindow):
                 piece_types,
                 tolerances,
                 desired,
-                SearchConfig(
-                    beam_width=100,
-                ),
+                SearchConfig(beam_width=100),
             )
 
             self.calculate_button.setEnabled(True)
-
             if result is None:
                 QMessageBox.information(
                     self, "No solution",
-                    "No candidate placements could be generated."
+                    "The search could not generate any candidate placements.",
                 )
-                self.status.setText("No candidates generated.")
+                self.status.setText("No candidate placements found.")
                 return
 
-            # 7. Display results.
-            ev = result.evaluation
-
-            if not ev.valid:
+            if not result.placements:
                 QMessageBox.information(
-                    self,
-                    "No valid solution found",
-                    result.message,
+                    self, "No valid solution found",
+                    f"{result.message}\n\n"
+                    f"Candidates: {result.candidate_count}\n"
+                    f"States explored: {result.explored_states}",
                 )
-                self.status.setText("No valid solution found.")
+                self.status.setText("No valid configuration found.")
                 return
 
-            placement_lines = [
-                f"{p.piece_name} at {p.anchor}"
-                for p in result.placements
-            ]
-
-            message = (
-                f"Objective: {ev.objective:.2f}\n"
-                f"Attack: {ev.final_attack:.2f}\n"
-                f"Defence: {ev.final_defence:.2f}\n"
-                f"Multiplier: {ev.multiplier:.2f}\n\n"
-                f"Pieces used: {len(result.placements)}\n"
-                f"Activated regions: {len(ev.activated_region_ids)}\n"
-                f"States explored: {result.explored_states}\n\n"
-                f"Placements:\n"
-                + "\n".join(placement_lines)
-                + "\n\n"
-                + result.message
+            dialog = SolutionPreviewDialog(
+                board=board,
+                original_cells=dict(self.canvas.cells),
+                placements=result.placements,
+                evaluation=result.evaluation,
+                tolerances=tolerances,
+                explored_states=result.explored_states,
+                candidate_count=result.candidate_count,
+                message=result.message,
+                parent=self,
             )
-
-            QMessageBox.information(
-                self,
-                "Solver result",
-                message,
-            )
-
+            dialog.exec()
             self.status.setText(
-                f"Solution found — objective {ev.objective:.2f}"
+                f"Preview closed — {len(result.placements)} pieces, "
+                f"{len(result.evaluation.activated_region_ids)} regions activated."
             )
 
         except Exception as exc:
             self.calculate_button.setEnabled(True)
-            QMessageBox.critical(
-                self,
-                "Solver error",
-                str(exc),
-            )
-            self.status.setText("Solver error.")
+            QMessageBox.critical(self, "Calculation failed", str(exc))
+            self.status.setText("Calculation failed.")
 
     def save_board(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save hex board", "board.json", "JSON files (*.json)")
