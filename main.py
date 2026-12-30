@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
 
 
 from solver import Board, Region, RegionStats, PenaltyTolerances, DesiredOutcome, available_piece_types
-from search import solve, SearchConfig
+from search import solve as solve_primary, SearchConfig as PrimarySearchConfig
+from search2 import solve as solve_debug, SearchConfig as DebugSearchConfig
 from solution_preview import SolutionPreviewDialog
 
 
@@ -741,15 +742,29 @@ class MainWindow(QMainWindow):
         desired_layout.addLayout(colour_row)
 
         desired_layout.addStretch()
-        self.calculate_button = QPushButton("Calculate")
+        self.calculate_button = QPushButton("Calculate (search.py)")
         self.calculate_button.setMinimumHeight(38)
         self.calculate_button.setStyleSheet(
             "QPushButton { background: #287b68; border: 1px solid #55ad96; "
             "border-radius: 5px; padding: 8px 12px; color: white; font-weight: 700; }"
             "QPushButton:hover { background: #32947c; }"
         )
-        self.calculate_button.clicked.connect(self.calculate_solution)
+        self.calculate_button.clicked.connect(
+            lambda: self.calculate_solution(use_debug_search=False)
+        )
         desired_layout.addWidget(self.calculate_button)
+
+        self.debug_calculate_button = QPushButton("Debug Calculate (search2.py)")
+        self.debug_calculate_button.setMinimumHeight(34)
+        self.debug_calculate_button.setStyleSheet(
+            "QPushButton { background: #344b65; border: 1px solid #6685a3; "
+            "border-radius: 5px; padding: 7px 12px; color: white; font-weight: 600; }"
+            "QPushButton:hover { background: #405e7d; }"
+        )
+        self.debug_calculate_button.clicked.connect(
+            lambda: self.calculate_solution(use_debug_search=True)
+        )
+        desired_layout.addWidget(self.debug_calculate_button)
         body.addWidget(desired)
         root_layout.addLayout(body, 1)
 
@@ -1129,8 +1144,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Preset load failed", str(exc))
 
-    def calculate_solution(self):
-        """Run the current search and open an inspectable placement preview."""
+    def calculate_solution(self, use_debug_search=False):
+        """Run either search implementation and open an inspectable placement preview."""
         try:
             regions = []
             visited = set()
@@ -1204,18 +1219,23 @@ class MainWindow(QMainWindow):
                 raise ValueError("Enable at least one piece tier.")
 
             self.calculate_button.setEnabled(False)
-            self.status.setText("Searching for a solution…")
+            self.debug_calculate_button.setEnabled(False)
+            search_name = "search2.py" if use_debug_search else "search.py"
+            self.status.setText(f"Searching with {search_name}…")
             QApplication.processEvents()
 
-            result = solve(
+            search_fn = solve_debug if use_debug_search else solve_primary
+            search_config = DebugSearchConfig if use_debug_search else PrimarySearchConfig
+            result = search_fn(
                 board,
                 piece_types,
                 tolerances,
                 desired,
-                SearchConfig(beam_width=100),
+                search_config(beam_width=100),
             )
 
             self.calculate_button.setEnabled(True)
+            self.debug_calculate_button.setEnabled(True)
             if result is None:
                 QMessageBox.information(
                     self, "No solution",
@@ -1253,6 +1273,7 @@ class MainWindow(QMainWindow):
 
         except Exception as exc:
             self.calculate_button.setEnabled(True)
+            self.debug_calculate_button.setEnabled(True)
             QMessageBox.critical(self, "Calculation failed", str(exc))
             self.status.setText("Calculation failed.")
 

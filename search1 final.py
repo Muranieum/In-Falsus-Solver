@@ -71,6 +71,9 @@ class _State:
     placements: tuple[Placement, ...]
     evaluation: Evaluation
     pp: int
+    # Chronological decisions are kept separately because placements are
+    # canonicalised/sorted for state deduplication.
+    history: tuple[str, ...] = ()
 
 
 
@@ -84,6 +87,16 @@ def _pkey(p: Placement):
 
 def _ckey(ps):
     return tuple(sorted(_pkey(p) for p in ps))
+
+
+def _placement_label(p: Placement) -> str:
+    return f"{p.piece_name}@({p.anchor[0]}, {p.anchor[1]})"
+
+
+def _region_history_step(region_id, added, before_pp, after_pp):
+    pieces = ", ".join(_placement_label(p) for p in added) or "(no new pieces)"
+    return (f"Activate region {region_id}: {pieces} "
+            f"[PP {before_pp} -> {after_pp}]")
 
 
 def _touches(a: Placement, b: Placement) -> bool:
@@ -313,7 +326,13 @@ def _merge(board, state, cover, tolerances, desired, max_pieces, max_excess=1):
     # actually activates a region that was not active before.
     if ev.total_excess > state.evaluation.total_excess and not newly_activated:
         return None
-    return _State(ps, ev, _pp(board, ps))
+    new_keys = {_pkey(p) for p in cover.placements} - {
+        _pkey(p) for p in state.placements
+    }
+    added = [p for p in cover.placements if _pkey(p) in new_keys]
+    new_pp = _pp(board, ps)
+    step = _region_history_step(cover.region_id, added, state.pp, new_pp)
+    return _State(ps, ev, new_pp, state.history + (step,))
 
 
 def _marginal_rank(state, cover, board, tolerances, desired, max_pieces):
@@ -495,7 +514,14 @@ def _pair_realisations(board, state, comp_a, comp_b, region_options,
                 by_key.update({_pkey(p): p for p in cover.placements})
                 ps = tuple(by_key[k] for k in sorted(by_key))
                 ev = evaluate_configuration(board, ps, tolerances, desired)
-                if not _allowed(ev, ps, max_pieces, max_excess):
+                # Disconnect excess is temporarily allowed here: these are
+                # deliberately disconnected island realisations that the
+                # connector search is about to join. All other M excesses
+                # remain constrained during reconfiguration.
+                non_disconnect_excess = (ev.iota_penalty
+                                         + ev.out_of_bounds_penalty
+                                         + ev.overlap_penalty)
+                if len(ps) > max_pieces or non_disconnect_excess > max_excess:
                     continue
                 expanded.append(_State(ps, ev, _pp(board, ps)))
             if counter[0] >= config.max_states:
@@ -607,72 +633,185 @@ def _retain_lowest_pp(items, limit):
 
 
 def _connected_variants(board, state, region_options, types, tolerances,
-                        desired, max_pieces, config, counter, max_excess=1):
-    """Find one-piece connections for the closest island pair(s), then stop.
+                        desired, max_pieces, config, counter, max_excess=1,
+                        connection_cache=None, explored_log=None):
+    """Connect islands by reconfiguring selected regions and adding <=2 pieces.
 
-    All island pairs tied for minimum hex distance are checked. Candidate
-    placements are generated around the five closest cell-pair anchors on
-    the first island and retained only if they touch both selected islands.
-    If any valid one-piece connection is found, no further connector search
-    is performed in this call.
+    A single global pool is retained across tied closest island pairs and their
+    five closest point-pairs. One-piece candidates are exhausted before the
+    two-piece fallback is considered. The process repeats until disconnect is
+    within tolerance or no legal connection can be found.
     """
-    components = _components(state.placements)
-    if len(components) < 2:
-        return []
+    cache = connection_cache if connection_cache is not None else {}
+    current = [state]
+    completed = []
 
-    closest_pairs = _closest_component_pairs(state.placements, limit_points=5)
-    if not closest_pairs:
-        return []
+    def cache_candidates(point_pairs, existing_keys):
+        # Cache each individual closest connection-point pair. A later cover
+        # that shares a point pair reuses its candidate placements; only novel
+        # point pairs are expanded. Every reused placement is still checked
+        # against the new complete configuration before it can be accepted.
+        pair_set = tuple(sorted(tuple(pair) for pair in point_pairs))
+        if explored_log is not None and pair_set not in explored_log:
+            explored_log.append(pair_set)
+        merged = {}
+        for point_pair in pair_set:
+            if point_pair not in cache:
+                _, endpoint_a, _ = point_pair
+                generated = _placements_touching_cells(
+                    types, {endpoint_a}, set())
+                cache[point_pair] = {_pkey(x): x for x in generated}
+            merged.update(cache[point_pair])
+        return tuple(merged[k] for k in sorted(merged)
+                     if k not in existing_keys)
 
-    found = {}
-    old_disconnect = len(components) - 1
-
-    # Evaluate every island pair tied for the smallest node distance.
-    for comp_a, comp_b, point_pairs in closest_pairs:
-        island_a = tuple(state.placements[i] for i in comp_a)
-        island_b = tuple(state.placements[i] for i in comp_b)
-        existing_keys = {_pkey(p) for p in state.placements}
-
-        # Generate each geometric placement once from the five closest
-        # endpoints on island A, then test whether it also touches island B.
-        endpoint_a = {a for _, a, _ in point_pairs}
-        candidates = _placements_touching_cells(
-            types, endpoint_a, existing_keys)
-
-        for candidate in candidates:
-            if counter[0] >= config.max_states:
-                break
-            if not any(_touches(candidate, old) for old in island_a):
+    # A connector operation can add at most two pieces. Repeat separate
+    # operations to resolve additional disconnected islands.
+    while current and counter[0] < config.max_states:
+        round_pool = {}
+        any_one_piece = False
+        for base in current:
+            components = _components(base.placements)
+            if len(components) - 1 <= tolerances.disconnect:
+                completed.append(base)
                 continue
-            if not any(_touches(candidate, old) for old in island_b):
-                continue
+            closest = _closest_component_pairs(base.placements, limit_points=5)
+            for comp_a, comp_b, point_pairs in closest:
+                if counter[0] >= config.max_states:
+                    break
+                realisations = _pair_realisations(
+                    board, base, comp_a, comp_b, region_options, tolerances,
+                    desired, max_pieces, config, counter, max_excess)
+                for realised in realisations:
+                    realised_components = _components(realised.placements)
+                    if len(realised_components) - 1 <= tolerances.disconnect:
+                        completed.append(realised)
+                        continue
+                    if len(realised_components) < 2:
+                        continue
+                    # Re-identify the two selected islands by overlap with the
+                    # original pair's cells; reconfiguration may alter indices.
+                    old_a = {c for i in comp_a for c in base.placements[i].cells}
+                    old_b = {c for i in comp_b for c in base.placements[i].cells}
+                    ranked = []
+                    for i, comp in enumerate(realised_components):
+                        cells = {c for j in comp for c in realised.placements[j].cells}
+                        ranked.append((len(cells & old_a), len(cells & old_b), i))
+                    ia = max(ranked, key=lambda x: (x[0], x[1]))[2]
+                    ib = max(ranked, key=lambda x: (x[1], x[0]))[2]
+                    if ia == ib:
+                        continue
+                    ca, cb = realised_components[ia], realised_components[ib]
+                    points = point_pairs
+                    existing = {_pkey(x) for x in realised.placements}
+                    candidates = cache_candidates(points, existing)
+                    a_ps = [realised.placements[i] for i in ca]
+                    b_ps = [realised.placements[i] for i in cb]
+                    for connector in candidates:
+                        if not any(_touches(connector, x) for x in a_ps):
+                            continue
+                        if not any(_touches(connector, x) for x in b_ps):
+                            continue
+                        counter[0] += 1
+                        ps = tuple(sorted(realised.placements + (connector,), key=_pkey))
+                        ev = evaluate_configuration(board, ps, tolerances, desired)
+                        non_disconnect_excess = (ev.iota_penalty
+                                                 + ev.out_of_bounds_penalty
+                                                 + ev.overlap_penalty)
+                        if len(ps) > max_pieces or non_disconnect_excess > max_excess:
+                            continue
+                        if not set(realised.evaluation.activated_region_ids).issubset(ev.activated_region_ids):
+                            continue
+                        item = _State(ps, ev, _pp(board, ps), realised.history + (
+                            f"Connect islands with {_placement_label(connector)} "
+                            f"[PP {realised.pp} -> {_pp(board, ps)}]",))
+                        round_pool[_ckey(ps)] = item
+                        any_one_piece = True
+                        if counter[0] >= config.max_states:
+                            break
+                    if counter[0] >= config.max_states:
+                        break
+                if counter[0] >= config.max_states:
+                    break
 
-            counter[0] += 1
-            placements = tuple(sorted(
-                state.placements + (candidate,), key=_pkey))
-            ev = evaluate_configuration(
-                board, placements, tolerances, desired)
-            if not _allowed(ev, placements, max_pieces, max_excess):
-                continue
-            if not set(state.evaluation.activated_region_ids).issubset(
-                    ev.activated_region_ids):
-                continue
+        # If at least one one-piece result exists, never pay for a two-piece
+        # bridge in this connection round. The pool is global across pairs.
+        if not any_one_piece and counter[0] < config.max_states:
+            two_pool = {}
+            for base in current:
+                components = _components(base.placements)
+                if len(components) - 1 <= tolerances.disconnect:
+                    continue
+                for comp_a, comp_b, point_pairs in _closest_component_pairs(base.placements, 5):
+                    realisations = _pair_realisations(
+                        board, base, comp_a, comp_b, region_options, tolerances,
+                        desired, max_pieces, config, counter, max_excess)
+                    for realised in realisations:
+                        comps = _components(realised.placements)
+                        old_a = {c for i in comp_a for c in base.placements[i].cells}
+                        old_b = {c for i in comp_b for c in base.placements[i].cells}
+                        scores = []
+                        for idx, comp in enumerate(comps):
+                            cells = {c for j in comp for c in realised.placements[j].cells}
+                            scores.append((len(cells & old_a), len(cells & old_b), idx))
+                        ia = max(scores, key=lambda x:(x[0],x[1]))[2]
+                        ib = max(scores, key=lambda x:(x[1],x[0]))[2]
+                        if ia == ib:
+                            continue
+                        ca, cb = comps[ia], comps[ib]
+                        a_ps = [realised.placements[i] for i in ca]
+                        b_ps = [realised.placements[i] for i in cb]
+                        existing = {_pkey(x) for x in realised.placements}
+                        candidates = cache_candidates(point_pairs, existing)
+                        max_span = max((_hex_distance(a,b) for t in types for a in t.cells for b in t.cells), default=0)
+                        b_cells = {c for x in b_ps for c in x.cells}
+                        for first in candidates:
+                            if not any(_touches(first,x) for x in a_ps):
+                                continue
+                            if min((_hex_distance(c,b) for c in first.cells for b in b_cells), default=10**9) > max_span + 1:
+                                continue
+                            second_pool = _placements_touching_cells(types, first.cells, existing | {_pkey(first)})
+                            for second in second_pool:
+                                if not any(_touches(second,x) for x in b_ps):
+                                    continue
+                                counter[0] += 1
+                                ps = tuple(sorted(realised.placements + (first,second), key=_pkey))
+                                ev = evaluate_configuration(board, ps, tolerances, desired)
+                                non_disconnect_excess = (ev.iota_penalty
+                                                         + ev.out_of_bounds_penalty
+                                                         + ev.overlap_penalty)
+                                if len(ps) > max_pieces or non_disconnect_excess > max_excess:
+                                    continue
+                                if not set(realised.evaluation.activated_region_ids).issubset(ev.activated_region_ids):
+                                    continue
+                                if len(_components(ps)) >= len(_components(realised.placements)):
+                                    continue
+                                two_pool[_ckey(ps)] = _State(ps, ev, _pp(board,ps), realised.history + (
+                                    f"Connect islands with {_placement_label(first)} + {_placement_label(second)} "
+                                    f"[PP {realised.pp} -> {_pp(board,ps)}]",))
+                                if counter[0] >= config.max_states:
+                                    break
+                            if counter[0] >= config.max_states:
+                                break
+                        if counter[0] >= config.max_states:
+                            break
+            round_pool = two_pool
 
-            new_disconnect = _raw_costs(board, placements)[2]
-            if new_disconnect >= old_disconnect:
-                continue
-
-            item = _State(placements, ev, _pp(board, placements))
-            found[_ckey(placements)] = item
-
-        if counter[0] >= config.max_states:
+        if not round_pool:
+            break
+        next_states = _retain_lowest_pp(list(round_pool.values()), config.max_region_configurations)
+        current = []
+        for item in next_states:
+            if len(_components(item.placements)) - 1 <= tolerances.disconnect:
+                completed.append(item)
+            else:
+                current.append(item)
+        if not current:
             break
 
-    # A successful one-piece connection is the only operation attempted.
-    # Do not reconfigure covers or search for two-piece bridges here.
-    return _retain_lowest_pp(
-        list(found.values()), config.max_region_configurations)
-
+    completed.extend(x for x in current
+                     if len(_components(x.placements)) - 1 <= tolerances.disconnect)
+    return _retain_lowest_pp(completed, config.max_region_configurations)
 
 
 def _retain_states(items, limit):
@@ -690,175 +829,102 @@ def _retain_states(items, limit):
 
 def _run_expansion(board, piece_types, tolerances, desired, config, max_pieces,
                   region_options, max_excess, log=None):
-    """Run one expansion pass using the supplied M-class cover pools."""
-    first_options = []
-    for rid, covers in region_options.items():
-        for cover in covers:
-            first_options.append((cover.efficiency, -cover.pp,
-                                  len(cover.coverage), rid, cover))
+    """Expand cached regions, invoking staged connectivity only past tolerance."""
+    first_options = [(cover.efficiency, -cover.pp, len(cover.coverage), rid, cover)
+                     for rid, covers in region_options.items() for cover in covers]
     if not first_options:
         return [], 0, True
-
-    first_options.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3],
-                                      _ckey(x[4].placements)))
+    first_options.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3], _ckey(x[4].placements)))
     first_rid = first_options[0][3]
-    frontier = [
-        _State(c.placements,
-               evaluate_configuration(board, c.placements, tolerances, desired),
-               c.pp)
-        for c in region_options[first_rid]
-        if c.excess <= max_excess
-    ]
+    frontier = [_State(c.placements,
+                       evaluate_configuration(board,c.placements,tolerances,desired),
+                       c.pp, (_region_history_step(c.region_id,c.placements,0,c.pp),))
+                for c in region_options[first_rid] if c.excess <= max_excess]
     frontier = _retain_states(frontier, config.max_region_configurations)
     visited = {_ckey(x.placements) for x in frontier}
     valid = {}
     counter = [0]
+    connection_cache = {}
+    explored_point_sets = []
     round_no = 1
 
     while frontier and counter[0] < config.max_states:
-        round_started = time.perf_counter()
-        states_before_round = counter[0]
-        frontier_before_round = len(frontier)
+        began = time.perf_counter()
+        before = counter[0]
         children = []
-        all_regions_done = True
         for state in frontier:
             if state.evaluation.valid and state.evaluation.total_excess <= max_excess:
                 valid[_ckey(state.placements)] = state
             activated = set(state.evaluation.activated_region_ids)
-            remaining = [rid for rid, covers in region_options.items()
+            remaining = [(rid,covers) for rid,covers in region_options.items()
                          if rid not in activated and covers]
             if not remaining:
                 continue
-            all_regions_done = False
-
-            ranked_regions = []
             state_keys = {_pkey(p) for p in state.placements}
-            # The pass-specific hard piece budget is iota, plus one only in
-            # the M<=1 pass. Other excess penalties may make the effective
-            # budget smaller; _merge() still checks those exact constraints.
             piece_budget = tolerances.iota + max_excess
             pieces_left = piece_budget - len(state_keys)
-
-            for rid in remaining:
-                covers_for_region = region_options[rid]
-                # Once this M<=1 pass has spent its single excess point,
-                # only consider individually M=0 region covers. The merged
-                # configuration is still re-evaluated by _merge(), so an
-                # M=0 cover that creates another excess point is rejected.
-                if max_excess == 1 and state.evaluation.total_excess == 1:
-                    covers_for_region = tuple(
-                        cover for cover in covers_for_region
-                        if cover.excess == 0)
-                    if not covers_for_region:
+            ranked = []
+            for rid, covers in remaining:
+                # Region order is always based on its standalone cached
+                # efficiency, never marginal AD/PP against this state.
+                viable = []
+                for cover in covers:
+                    keys = {_pkey(p) for p in cover.placements}
+                    if len(state_keys | keys) > piece_budget:
                         continue
-                # Compute the cheapest possible addition for this region,
-                # accounting for placements already present in the state.
-                min_additional = min(
-                    (len({_pkey(p) for p in cover.placements} - state_keys)
-                     for cover in covers_for_region),
-                    default=piece_budget + 1)
-                if min_additional > pieces_left:
-                    continue
-
-                ranked_covers = []
-                for cover in covers_for_region:
-                    cover_keys = {_pkey(p) for p in cover.placements}
-                    combined_piece_count = len(state_keys | cover_keys)
-                    # Avoid expensive evaluation of a cover that cannot fit
-                    # in the remaining iota-derived piece allowance.
-                    if combined_piece_count > piece_budget:
-                        continue
-                    merged = _merge(board, state, cover, tolerances, desired,
-                                    max_pieces, max_excess)
-                    if merged is None:
-                        continue
-                    delta_pp = max(1, merged.pp - state.pp)
-                    delta_ad = max(
-                        0, merged.evaluation.attack + merged.evaluation.defence
-                        - state.evaluation.attack - state.evaluation.defence)
-                    ranked_covers.append((
-                        delta_ad / delta_pp, -merged.pp,
-                        sum(len(p.cells) for p in merged.placements), merged))
-                if ranked_covers:
-                    ranked_covers.sort(key=lambda x: (
-                        -x[0], -x[1], -x[2], _ckey(x[3].placements)))
-                    best = ranked_covers[0]
-                    ranked_regions.append((
-                        best[0], -best[1], -best[2], rid,
-                        [x[3] for x in ranked_covers]))
-            if not ranked_regions:
+                    merged = _merge(board,state,cover,tolerances,desired,max_pieces,max_excess)
+                    if merged is not None:
+                        viable.append((cover.efficiency, cover.pp,
+                                       -len(cover.coverage), merged))
+                if viable:
+                    viable.sort(key=lambda x:(-x[0],x[1],x[2],_ckey(x[3].placements)))
+                    ranked.append((viable[0][0],rid,viable))
+            if not ranked:
                 continue
-            ranked_regions.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
-            current_disconnect = _raw_costs(board, state.placements)[2]
-            selected = ranked_regions[:max(1, config.region_branch_width)]
-            for _, _, _, rid, covers in selected:
-                for child in covers[:config.max_region_configurations]:
+            ranked.sort(key=lambda x:(-x[0],x[1]))
+            for _, rid, viable in ranked[:max(1,config.region_branch_width)]:
+                for _,_,_,child in viable[:config.max_region_configurations]:
                     if counter[0] >= config.max_states:
                         break
-                    child_disconnect = _raw_costs(board, child.placements)[2]
-                    children.append(child)
-                    if child_disconnect > tolerances.disconnect:
-                        connected_child = _connected_variants(
-                            board, child, region_options, piece_types, tolerances,
-                            desired, max_pieces, config, counter, max_excess)
-                        children.extend(connected_child)
-                        if current_disconnect > 0:
-                            connected_existing = _connected_variants(
-                                board, state, region_options, piece_types,
-                                tolerances, desired, max_pieces, config,
-                                counter, max_excess)
-                            for connected in connected_existing:
-                                by_key = {_pkey(p): p for p in connected.placements}
-                                by_key.update({_pkey(p): p for p in child.placements})
-                                combined = tuple(by_key[k] for k in sorted(by_key))
-                                combined_ev = evaluate_configuration(
-                                    board, combined, tolerances, desired)
-                                if _allowed(combined_ev, combined, max_pieces,
-                                            max_excess):
-                                    children.append(_State(
-                                        combined, combined_ev,
-                                        _pp(board, combined)))
+                    disconnect = _raw_costs(board,child.placements)[2]
+                    if disconnect > tolerances.disconnect:
+                        connected = _connected_variants(
+                            board,child,region_options,piece_types,tolerances,desired,
+                            max_pieces,config,counter,max_excess,connection_cache,
+                            explored_point_sets)
+                        children.extend(connected)
+                    else:
+                        children.append(child)
                     counter[0] += 1
                 if counter[0] >= config.max_states:
                     break
-
-            if current_disconnect > tolerances.disconnect:
-                connected = _connected_variants(
-                    board, state, region_options, piece_types, tolerances,
-                    desired, max_pieces, config, counter, max_excess)
-                children.extend(connected)
-
-        if all_regions_done:
-            break
-        fresh = []
+        fresh=[]
         for child in children:
-            key = _ckey(child.placements)
+            key=_ckey(child.placements)
             if key not in visited:
-                visited.add(key)
-                fresh.append(child)
-        frontier = _retain_states(fresh, config.beam_width)
-        round_elapsed = time.perf_counter() - round_started
-        round_states = counter[0] - states_before_round
+                visited.add(key); fresh.append(child)
+        frontier=_retain_states(fresh,config.beam_width)
+        elapsed=time.perf_counter()-began
         if log is not None:
-            pass_name = "M=0" if max_excess == 0 else "M<=1"
-            log(
-                f"{pass_name} expansion round {round_no}: "
-                f"{round_elapsed:.2f}s; {round_states:,} states "
-                f"({counter[0]:,} cumulative); "
-                f"frontier {frontier_before_round}->{len(frontier)}; "
-                f"{len(valid)} valid."
-            )
+            pass_name="M=0" if max_excess==0 else "M<=1"
+            log(f"{pass_name} expansion round {round_no}: {elapsed:.2f}s; "
+                f"{counter[0]-before:,} states ({counter[0]:,} cumulative); "
+                f"frontier {len(frontier)}; {len(valid)} valid; "
+                f"{len(connection_cache)} cached point-pairs.")
         round_no += 1
-        if not frontier:
-            break
-
-    complete = counter[0] < config.max_states
-    final = dict(valid)
-    for state in frontier:
-        ev = evaluate_configuration(board, state.placements, tolerances, desired)
-        if ev.valid and ev.total_excess <= max_excess:
-            final[_ckey(state.placements)] = state
-    return list(final.values()), counter[0], complete
+    if log is not None and explored_point_sets:
+        log(f"Explored {len(explored_point_sets)} five-point connection sets:")
+        for point_set in explored_point_sets:
+            details = "; ".join(
+                f"d={distance} {a}<->{b}" for distance, a, b in point_set)
+            log(f"  {details}")
+    complete=counter[0] < config.max_states
+    final=dict(valid)
+    for item in frontier:
+        ev=evaluate_configuration(board,item.placements,tolerances,desired)
+        if ev.valid and ev.total_excess<=max_excess:
+            final[_ckey(item.placements)]=item
+    return list(final.values()),counter[0],complete
 
 
 def solve(board: Board, piece_types: Sequence[PieceType],
@@ -946,6 +1012,18 @@ def solve(board: Board, piece_types: Sequence[PieceType],
     log(f"Finished in {time.perf_counter()-started:.2f}s; "
         f"{len(final)} valid configurations; best AD={best.evaluation.objective}; "
         f"{explored:,} states.")
+    log("=" * 68)
+    log("WINNING SOLUTION: CHRONOLOGICAL PIECE-PLACEMENT DECISIONS")
+    log("=" * 68)
+    if best.history:
+        for index, step in enumerate(best.history, 1):
+            log(f"{index:02d}. {step}")
+    else:
+        log("No chronological history was retained for this state.")
+    log("-" * 68)
+    log(f"Final pieces: {len(best.placements)} | Final PP: {best.pp} "
+        f"| Final AD: {best.evaluation.objective}")
+    log("=" * 68)
     return SearchResult(
         best.placements, best.evaluation, explored, candidate_count, complete,
         "Best configuration found by two-pass staged connectivity search."
