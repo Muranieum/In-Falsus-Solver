@@ -19,4 +19,4 @@ dist/
 # Environment variables / secrets
 .env
 
-.card_presets.json/
+card_presets.json
