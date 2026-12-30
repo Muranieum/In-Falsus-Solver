@@ -1,3 +1,4 @@
+import argparse
 import json
 import math
 import sys
@@ -16,7 +17,17 @@ from PySide6.QtWidgets import (
 
 from solver import Board, Region, RegionStats, PenaltyTolerances, DesiredOutcome, available_piece_types
 from search import solve as solve_primary, SearchConfig as PrimarySearchConfig
-from search2 import solve as solve_debug, SearchConfig as DebugSearchConfig
+try:
+    from search2 import solve as solve_debug, SearchConfig as DebugSearchConfig
+    SEARCH2_AVAILABLE = True
+    SEARCH2_IMPORT_ERROR = None
+except ModuleNotFoundError as exc:
+    if exc.name != "search2":
+        raise
+    solve_debug = None
+    DebugSearchConfig = None
+    SEARCH2_AVAILABLE = False
+    SEARCH2_IMPORT_ERROR = exc
 from solution_preview import SolutionPreviewDialog
 
 
@@ -433,7 +444,7 @@ class HexCanvas(QGraphicsView):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, debug_enabled=False):
         super().__init__()
         self.setWindowTitle("In Falsus Editor")
         self.resize(1500, 900)
@@ -742,7 +753,7 @@ class MainWindow(QMainWindow):
         desired_layout.addLayout(colour_row)
 
         desired_layout.addStretch()
-        self.calculate_button = QPushButton("Calculate (search.py)")
+        self.calculate_button = QPushButton("Calculate")
         self.calculate_button.setMinimumHeight(38)
         self.calculate_button.setStyleSheet(
             "QPushButton { background: #287b68; border: 1px solid #55ad96; "
@@ -754,17 +765,19 @@ class MainWindow(QMainWindow):
         )
         desired_layout.addWidget(self.calculate_button)
 
-        self.debug_calculate_button = QPushButton("Debug Calculate (search2.py)")
-        self.debug_calculate_button.setMinimumHeight(34)
-        self.debug_calculate_button.setStyleSheet(
-            "QPushButton { background: #344b65; border: 1px solid #6685a3; "
-            "border-radius: 5px; padding: 7px 12px; color: white; font-weight: 600; }"
-            "QPushButton:hover { background: #405e7d; }"
-        )
-        self.debug_calculate_button.clicked.connect(
-            lambda: self.calculate_solution(use_debug_search=True)
-        )
-        desired_layout.addWidget(self.debug_calculate_button)
+        self.debug_calculate_button = None
+        if debug_enabled and SEARCH2_AVAILABLE:
+            self.debug_calculate_button = QPushButton("Debug Calculate (search2.py)")
+            self.debug_calculate_button.setMinimumHeight(34)
+            self.debug_calculate_button.setStyleSheet(
+                "QPushButton { background: #344b65; border: 1px solid #6685a3; "
+                "border-radius: 5px; padding: 7px 12px; color: white; font-weight: 600; }"
+                "QPushButton:hover { background: #405e7d; }"
+            )
+            self.debug_calculate_button.clicked.connect(
+                lambda: self.calculate_solution(use_debug_search=True)
+            )
+            desired_layout.addWidget(self.debug_calculate_button)
         body.addWidget(desired)
         root_layout.addLayout(body, 1)
 
@@ -1219,7 +1232,8 @@ class MainWindow(QMainWindow):
                 raise ValueError("Enable at least one piece tier.")
 
             self.calculate_button.setEnabled(False)
-            self.debug_calculate_button.setEnabled(False)
+            if self.debug_calculate_button is not None:
+                self.debug_calculate_button.setEnabled(False)
             search_name = "search2.py" if use_debug_search else "search.py"
             self.status.setText(f"Searching with {search_name}…")
             QApplication.processEvents()
@@ -1235,7 +1249,8 @@ class MainWindow(QMainWindow):
             )
 
             self.calculate_button.setEnabled(True)
-            self.debug_calculate_button.setEnabled(True)
+            if self.debug_calculate_button is not None:
+                self.debug_calculate_button.setEnabled(True)
             if result is None:
                 QMessageBox.information(
                     self, "No solution",
@@ -1273,7 +1288,8 @@ class MainWindow(QMainWindow):
 
         except Exception as exc:
             self.calculate_button.setEnabled(True)
-            self.debug_calculate_button.setEnabled(True)
+            if self.debug_calculate_button is not None:
+                self.debug_calculate_button.setEnabled(True)
             QMessageBox.critical(self, "Calculation failed", str(exc))
             self.status.setText("Calculation failed.")
 
@@ -1300,7 +1316,25 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    window = MainWindow()
+    parser = argparse.ArgumentParser(description="In Falsus Editor")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Expose the experimental search2 calculator.",
+    )
+    args, qt_args = parser.parse_known_args()
+
+    app = QApplication([sys.argv[0], *qt_args])
+    window = MainWindow(debug_enabled=args.debug)
     window.show()
+
+    if args.debug and not SEARCH2_AVAILABLE:
+        QMessageBox.warning(
+            window,
+            "Experimental solver unavailable",
+            "The --debug flag was supplied, but search2.py could not be imported.\n\n"
+            f"Import error: {SEARCH2_IMPORT_ERROR}\n\n"
+            "The standard Calculate button is still available.",
+        )
+
     sys.exit(app.exec())

@@ -1,7 +1,7 @@
 """Focused tests for the initial In Falsus beam-search implementation."""
 
 from solver import Board, Region, RegionStats, PieceType, PenaltyTolerances
-from search import SearchConfig, generate_relevant_candidates, solve
+from  import SearchConfig, generate_relevant_candidates, solve
 
 
 def run_tests():
